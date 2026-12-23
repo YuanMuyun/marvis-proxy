@@ -1,8 +1,8 @@
 // Marvis Proxy — standalone OpenAI-compatible proxy for Tencent Marvis
 // Bundles marvis-plugin (MIT) under vendor/marvis-plugin. Data dir: %APPDATA%\MarvisProxy
 import http from "node:http"
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs"
-import { randomUUID, createHash, randomBytes } from "node:crypto"
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendFileSync, statSync } from "node:fs"
+import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import { join } from "node:path"
 import { homedir } from "node:os"
 import { loaderHook } from "../vendor/marvis-plugin/src/hooks/loader.mjs"
@@ -11,14 +11,15 @@ import { authorizeUrl, parseCallback, pastedInputOf, stateOf, extractCode, devic
 import { createDeviceRegistry, newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/device.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
+const VERSION = "1.1.0"
+const LOG_MAX_BYTES = 1024 * 1024
+const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
   || (process.platform === "win32" && process.env.APPDATA ? join(process.env.APPDATA, "MarvisProxy") : join(homedir(), ".config", "marvis-proxy"))
 const CONFIG_FILE = join(DATA_DIR, "config.json")
 const AUTH_FILE = join(DATA_DIR, "accounts.json")
 const LOG_FILE = join(DATA_DIR, "server.log")
-const ADMIN_TOKEN = process.env.MARVIS_ADMIN_TOKEN || ""
-const PORT = Number(process.env.MARVIS_PROXY_PORT || 0) || 3426
-const HOST = process.env.MARVIS_PROXY_HOST || "0.0.0.0"
+const ADMIN_FILE = join(DATA_DIR, "admin.token")
 const REFRESH_LEAD_MS = 5 * 60_000
 
 if (!process.env.MAGPIE_CONFIG) process.env.MAGPIE_CONFIG = DATA_DIR
@@ -31,22 +32,50 @@ const MODELS = [
 
 function log(...a) {
   const line = "[" + new Date().toISOString() + "] " + a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")
-  console.log(line)
-  try { writeFileSync(LOG_FILE, line + "\n", { flag: "a" }) } catch {}
+  try {
+    if (existsSync(LOG_FILE) && statSync(LOG_FILE).size > LOG_MAX_BYTES) renameSync(LOG_FILE, LOG_FILE + ".1")
+  } catch {}
+  try { appendFileSync(LOG_FILE, line + "\n") } catch {}
+  try { console.log(line) } catch {}
 }
 
 function loadConfig() {
   let cfg = null
+  let existed = false
   if (existsSync(CONFIG_FILE)) {
-    try { cfg = JSON.parse(readFileSync(CONFIG_FILE, "utf8")) } catch {}
+    existed = true
+    try { cfg = JSON.parse(readFileSync(CONFIG_FILE, "utf8")) } catch { cfg = null }
   }
-  if (!cfg || !cfg.apiKey) {
-    const key = "sk-marvis-" + createHash("sha256").update(randomUUID()).digest("hex").slice(0, 40)
-    cfg = { apiKey: key, port: cfg && cfg.port ? cfg.port : PORT }
-    writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2))
+  let changed = false
+  if (!cfg || typeof cfg !== "object") { cfg = {}; changed = true }
+  if (!cfg.apiKey || typeof cfg.apiKey !== "string") {
+    cfg.apiKey = "sk-marvis-" + createHash("sha256").update(randomUUID()).digest("hex").slice(0, 40)
+    changed = true
   }
-  if (process.env.MARVIS_PROXY_PORT) cfg.port = Number(process.env.MARVIS_PROXY_PORT)
+  if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) { cfg.port = 3426; changed = true }
+  if (typeof cfg.host !== "string" || !cfg.host) {
+    // 旧版配置没有 host 字段：沿用旧版的 0.0.0.0 监听行为；全新安装默认只监听本机
+    cfg.host = existed ? "0.0.0.0" : "127.0.0.1"
+    changed = true
+  }
+  if (process.env.MARVIS_PROXY_PORT) { cfg.port = Number(process.env.MARVIS_PROXY_PORT); changed = true }
+  if (process.env.MARVIS_PROXY_HOST) { cfg.host = process.env.MARVIS_PROXY_HOST; changed = true }
+  if (changed) { try { writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2)) } catch {} }
   return cfg
+}
+
+function ensureAdminToken() {
+  const envTok = process.env.MARVIS_ADMIN_TOKEN || ""
+  if (envTok) return envTok
+  try {
+    if (existsSync(ADMIN_FILE)) {
+      const t = readFileSync(ADMIN_FILE, "utf8").trim()
+      if (/^[0-9a-fA-F]{16,}$/.test(t)) return t
+    }
+  } catch {}
+  const t = randomBytes(16).toString("hex")
+  try { writeFileSync(ADMIN_FILE, t) } catch {}
+  return t
 }
 
 function normalizeAccount(v) {
@@ -72,7 +101,7 @@ function loadAccounts() {
   if (existsSync(AUTH_FILE)) {
     try {
       const saved = JSON.parse(readFileSync(AUTH_FILE, "utf8"))
-      for (const [k, v] of Object.entries(saved || {})) {
+      for (const [, v] of Object.entries(saved || {})) {
         const a = normalizeAccount(v)
         if (a) out[a.metadata.openid] = a
       }
@@ -90,6 +119,7 @@ function saveAccounts() {
 }
 
 const cfg = loadConfig()
+const ADMIN_TOKEN = ensureAdminToken()
 let accounts = loadAccounts()
 
 function acctKeys() { return Object.keys(accounts) }
@@ -144,13 +174,25 @@ function jsonRes(res, status, obj) {
   res.end(body)
 }
 
-function readBody(req) {
+function readBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = []
-    req.on("data", (c) => chunks.push(c))
+    let n = 0
+    req.on("data", (c) => {
+      n += c.length
+      if (n > limit) { reject(Object.assign(new Error("request body too large"), { code: "TOO_LARGE" })); req.destroy(); return }
+      chunks.push(c)
+    })
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
     req.on("error", reject)
   })
+}
+
+function tokenEquals(a, b) {
+  const x = Buffer.from(String(a || ""))
+  const y = Buffer.from(String(b || ""))
+  if (x.length === 0 || x.length !== y.length) return false
+  try { return timingSafeEqual(x, y) } catch { return false }
 }
 
 function accountList() {
@@ -194,17 +236,23 @@ function toAccount(acct) {
   }
 }
 
+function isLoopback(req) {
+  const a = req.socket.remoteAddress || ""
+  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1"
+}
+
 async function handleAdmin(req, res, url) {
+  if (!isLoopback(req)) return jsonRes(res, 403, { error: { message: "admin endpoints are local-only" } })
   if (!ADMIN_TOKEN) return jsonRes(res, 404, { error: { message: "admin disabled" } })
-  const tok = req.headers["x-admin-token"] || ""
-  if (tok !== ADMIN_TOKEN) return jsonRes(res, 403, { error: { message: "forbidden" } })
+  const tok = String(req.headers["x-admin-token"] || "")
+  if (!tokenEquals(tok, ADMIN_TOKEN)) return jsonRes(res, 403, { error: { message: "forbidden" } })
   const p = url.pathname
   if (req.method === "GET" && p === "/admin/status") {
-    return jsonRes(res, 200, { ok: true, port: cfg.port, accounts: accountList() })
+    return jsonRes(res, 200, { ok: true, version: VERSION, port: cfg.port, host: cfg.host, accounts: accountList() })
   }
   if (req.method === "POST" && p === "/admin/login/start") {
     let body = {}
-    try { body = JSON.parse(await readBody(req)) } catch {}
+    try { body = JSON.parse(await readBody(req, 1024 * 1024)) } catch {}
     const type = body.loginType === "WX" ? "WX" : "QC"
     const guid = newDeviceGuid()
     const authUrl = authorizeUrl(type, guid)
@@ -215,7 +263,7 @@ async function handleAdmin(req, res, url) {
   }
   if (req.method === "POST" && p === "/admin/login/callback") {
     let body = {}
-    try { body = JSON.parse(await readBody(req)) } catch {}
+    try { body = JSON.parse(await readBody(req, 1024 * 1024)) } catch {}
     const type = body.loginType === "WX" ? "WX" : "QC"
     const pasted = String(body.pasted || "").trim()
     if (!pasted) return jsonRes(res, 400, { error: { message: "empty pasted text" } })
@@ -239,7 +287,7 @@ async function handleAdmin(req, res, url) {
   }
   if (req.method === "POST" && p === "/admin/accounts/remove") {
     let body = {}
-    try { body = JSON.parse(await readBody(req)) } catch {}
+    try { body = JSON.parse(await readBody(req, 1024 * 1024)) } catch {}
     const key = String(body.key || "")
     if (accounts[key]) { delete accounts[key]; saveAccounts(); log("[account] removed") }
     return jsonRes(res, 200, { ok: true })
@@ -247,15 +295,87 @@ async function handleAdmin(req, res, url) {
   return jsonRes(res, 404, { error: { message: "not found" } })
 }
 
+async function handleChat(req, res, bodyText) {
+  let reqJson = null
+  try { reqJson = JSON.parse(bodyText) } catch {}
+  if (!reqJson || typeof reqJson !== "object" || Array.isArray(reqJson)) {
+    return jsonRes(res, 400, { error: { message: "invalid JSON body", type: "invalid_request_error" } })
+  }
+  const isStream = !!reqJson.stream
+  if (typeof reqJson.model === "string" && reqJson.model.startsWith("marvis/")) {
+    reqJson.model = reqJson.model.slice(7)
+    bodyText = JSON.stringify(reqJson)
+  }
+
+  let lastStatus = 502, lastText = ""
+  for (const key of pickOrder()) {
+    await ensureFresh(key)
+    let upstream
+    try {
+      const b = await bundleFor(key)
+      upstream = await b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: bodyText,
+      })
+    } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); continue }
+
+    if (upstream.status === 401) {
+      const ok = await ensureFresh(key, true)
+      if (ok) {
+        try {
+          const b2 = await bundleFor(key)
+          upstream = await b2.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: bodyText,
+          })
+        } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); continue }
+      }
+    }
+
+    if (upstream.ok) {
+      res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || (isStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8") })
+      if (upstream.body) {
+        try { for await (const chunk of upstream.body) res.write(chunk) } catch (e) { log("[stream] err :: " + String(e && e.message || e)) }
+      }
+      res.end()
+      return
+    }
+
+    const txt = await upstream.text().catch(() => "")
+    lastStatus = upstream.status; lastText = txt
+    log("[chat] upstream status=" + upstream.status + " openid=" + key.slice(0, 6) + "...")
+    const retryable = upstream.status === 429 || upstream.status === 401 || /risk_blocked|quota_exhausted|sign_in_expired|4100404|4100403|3000001/.test(txt)
+    if (!retryable) {
+      res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8" })
+      res.end(txt)
+      return
+    }
+  }
+  jsonRes(res, lastStatus, { error: { message: lastText.slice(0, 500), type: "upstream_error" } })
+}
+
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "Authorization, Content-Type",
+  "access-control-max-age": "86400",
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://x")
+    if (!url.pathname.startsWith("/admin/")) {
+      for (const [k, v] of Object.entries(CORS_HEADERS)) res.setHeader(k, v)
+      if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return }
+    }
     if (url.pathname.startsWith("/admin/")) return await handleAdmin(req, res, url)
-    if (req.method === "GET" && url.pathname === "/health") return jsonRes(res, 200, { ok: true, accounts: acctKeys().length, port: cfg.port })
+    if (req.method === "GET" && url.pathname === "/health") return jsonRes(res, 200, { ok: true, version: VERSION })
 
     const authz = req.headers["authorization"] || ""
     const token = authz.replace(/^Bearer\s+/i, "")
-    if (token !== cfg.apiKey) return jsonRes(res, 401, { error: { message: "invalid api key", type: "auth_error" } })
+    if (!tokenEquals(token, cfg.apiKey)) return jsonRes(res, 401, { error: { message: "invalid api key", type: "auth_error" } })
 
     if (req.method === "GET" && url.pathname === "/v1/models") {
       return jsonRes(res, 200, { object: "list", data: MODELS })
@@ -265,64 +385,26 @@ const server = http.createServer(async (req, res) => {
     }
     if (!acctKeys().length) return jsonRes(res, 503, { error: { message: "no marvis accounts; open the Marvis Proxy window and log in first", type: "no_accounts" } })
 
-    let bodyText = await readBody(req)
-    let reqJson = null
-    try { reqJson = JSON.parse(bodyText) } catch {}
-    const isStream = !!(reqJson && reqJson.stream)
-    if (reqJson && typeof reqJson.model === "string" && reqJson.model.startsWith("marvis/")) {
-      reqJson.model = reqJson.model.slice(7)
-      bodyText = JSON.stringify(reqJson)
-    }
-
-    let lastStatus = 502, lastText = ""
-    for (const key of pickOrder()) {
-      await ensureFresh(key)
-      let upstream
-      try {
-        const b = await bundleFor(key)
-        upstream = await b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: bodyText,
-        })
-      } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); continue }
-
-      if (upstream.status === 401) {
-        const ok = await ensureFresh(key, true)
-        if (ok) {
-          try {
-            const b2 = await bundleFor(key)
-            upstream = await b2.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: bodyText,
-            })
-          } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); continue }
-        }
-      }
-
-      if (upstream.ok) {
-        res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || (isStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8") })
-        if (upstream.body) { for await (const chunk of upstream.body) res.write(chunk) }
-        res.end()
-        return
-      }
-
-      const txt = await upstream.text().catch(() => "")
-      lastStatus = upstream.status; lastText = txt
-      const retryable = upstream.status === 429 || upstream.status === 401 || /risk_blocked|quota_exhausted|sign_in_expired|4100404|4100403|3000001/.test(txt)
-      if (!retryable) {
-        res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8" })
-        res.end(txt)
-        return
-      }
-    }
-    jsonRes(res, lastStatus, { error: { message: lastText.slice(0, 500), type: "upstream_error" } })
+    const bodyText = await readBody(req)
+    return await handleChat(req, res, bodyText)
   } catch (e) {
-    jsonRes(res, 500, { error: { message: String(e && e.stack || e), type: "server_error" } })
+    if (e && e.code === "TOO_LARGE") { try { jsonRes(res, 413, { error: { message: "request body too large" } }) } catch {} return }
+    try { jsonRes(res, 500, { error: { message: String(e && e.stack || e), type: "server_error" } }) } catch {}
   }
 })
 
-server.listen(cfg.port, HOST, () => {
-  log("marvis-proxy listening on " + HOST + ":" + cfg.port + " accounts=" + acctKeys().length + " data=" + DATA_DIR)
+server.on("error", (e) => {
+  if (e && e.code === "EADDRINUSE") log("[fatal] port " + cfg.port + " is already in use")
+  else log("[fatal] server error :: " + String(e && e.stack || e))
+  process.exit(1)
+})
+
+server.on("clientError", (e, socket) => { try { socket.destroy() } catch {} })
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => { log("[exit] " + sig); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 800).unref() })
+}
+
+server.listen(cfg.port, cfg.host, () => {
+  log("marvis-proxy " + VERSION + " listening on " + cfg.host + ":" + cfg.port + " accounts=" + acctKeys().length + " data=" + DATA_DIR)
 })

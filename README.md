@@ -5,6 +5,7 @@
 - 一个 Windows 桌面小窗口：启动/停止服务、显示 Base URL 与 API Key、登录账号、看日志
 - 支持 **QQ 登录 / 微信登录**（浏览器授权后粘贴回调地址）
 - 流式输出（SSE）+ 非流式，自动账号轮换，token 过期自动刷新
+- **默认只监听本机 127.0.0.1**；需要给手机等其他设备用时，在窗口里勾选「允许局域网访问」
 - 不依赖 magpie、不依赖 Marvis 客户端
 
 ## 安装
@@ -12,13 +13,16 @@
 1. 下载 Releases 里的 `MarvisProxy-Setup-x.y.z.exe` 安装（可选安装目录）
 2. 启动 **Marvis Proxy**
 3. 点 **QQ 登录** 或 **微信登录**：浏览器打开授权页 → 登录授权 → 浏览器停在 `yybadaccess.3g.qq.com/...marvis_oauth?login_type=...&code=...` 这个地址（页面可能显示无法访问，正常）→ 把地址栏整条复制，粘贴到窗口输入框 → 点「完成登录」
-4. 窗口顶部会显示 `Base URL`（形如 `http://192.168.1.5:3426/v1`）和 `API Key`，复制给其他软件即可
+4. 窗口顶部会显示 `Base URL`（形如 `http://127.0.0.1:3426/v1`）和 `API Key`，复制给其他软件即可
+5. 其他设备（手机、局域网内另一台电脑）要用：先勾选窗口里的 **「允许局域网访问」**，Base URL 会变成 `http://<本机局域网 IP>:3426/v1`，在手机浏览器/客户端里填这个地址和同一个 API Key；Windows 防火墙首次会弹窗，允许即可
 
 ## 接口
 
 - `GET /v1/models` — 模型列表
 - `POST /v1/chat/completions` — OpenAI Chat Completions（支持 `stream: true`）
-- `GET /health` — 无鉴权健康检查
+- `GET /health` — 无鉴权健康检查（返回版本号）
+
+所有 `/v1/*` 端点都带 CORS 头，浏览器里的网页客户端也能直接连。`/admin/*` 管理接口只接受本机回环访问，需要窗口内生成的 `x-admin-token`。
 
 模型 ID（带不带 `marvis/` 前缀都可以，转发时会去掉前缀）：
 
@@ -27,11 +31,17 @@
 
 请求头：`Authorization: Bearer <API Key>`（API Key 在窗口里，首次启动自动生成，存在 `%APPDATA%\MarvisProxy\config.json`）
 
+## 安全说明
+
+- **默认监听 `127.0.0.1:3426`**，只有本机能访问；旧版本升级后若 `config.json` 里没有 `host` 字段，会沿用旧行为监听 `0.0.0.0`，在窗口里取消勾选「允许局域网访问」即可收回到本机
+- `API Key` 是本机访问密钥，不是腾讯账号密码；泄露后可在 `%APPDATA%\MarvisProxy\config.json` 里改 `apiKey` 后重启
+- 管理接口 `/admin/*` 仅本机回环可用，并用 `x-admin-token`（`%APPDATA%\MarvisProxy\admin.token`，首次启动自动生成）做恒定时间比较；窗口每次启动读同一个 token，不会出现「GUI 换了 token 与旧服务不匹配」的 403
+- 账号凭据存在 `%APPDATA%\MarvisProxy\accounts.json`，不要分享这个文件
+- 请求体上限 64 MB，超限返回 413；日志超过 1 MB 自动轮转 `server.log.1`
+
 ## 注意事项
 
-- 默认监听 `0.0.0.0:3426`，局域网内其他设备（手机等）也能访问；只想本机用可改 `config.json` 的 `port`，或在防火墙阻止
-- 账号凭据存在 `%APPDATA%\MarvisProxy\accounts.json`，不要分享这个文件
-- token 会过期，窗口里显示每个账号的过期时间；管理员可在数据目录手工编辑 accounts.json
+- 账号登录态会自动刷新（过期前 5 分钟）；窗口里显示每个账号的过期时间
 - 上游会按设备指纹 + 出口 IP 风控（429 / 4100404）。多账号能降低单账号频率；风控时等一段时间或换网络出口
 - 本工具不提供任何账号，需自己的 QQ / 微信登录
 
@@ -39,19 +49,34 @@
 
 `%APPDATA%\MarvisProxy\`
 
-- `config.json` — `apiKey`、`port`
+- `config.json` — `apiKey`、`port`、`host`
+- `admin.token` — 管理接口令牌（仅本机可访问 `/admin/*`）
 - `accounts.json` — 登录账号（含 refresh token）
-- `server.log` — 运行日志
+- `server.log` — 运行日志（>1MB 轮转 `server.log.1`）
 
 ## 从源码构建
 
 需要：Windows、.NET Framework 4.x 的 `csc.exe`（系统自带）、`node.exe`（≥ 20，构建脚本从 PATH 找）、[Inno Setup 6](https://jrsoftware.org/isdl.php)（可选，仅打包安装程序用）。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1
+powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.0
 ```
 
 `build.ps1` 会编译 `gui\MarvisProxy.cs` → `dist\MarvisProxy.exe`，并（如果装了 Inno Setup）生成 `dist\MarvisProxy-Setup-<version>.exe`。
+
+## 更新日志
+
+### v1.1.0
+
+- 修复：GUI 与残留旧服务 token 不一致导致 `登录启动失败: forbidden`；窗口启动时会接管/清理旧版 server 进程（不区分路径大小写）
+- 安全：默认只监听本机 `127.0.0.1`，新增「允许局域网访问」开关；`/admin/*` 仅本机回环 + 恒定时间 token 校验
+- 健壮性：请求体上限、日志轮转、EADDRINUSE 明确提示、SIGINT/SIGTERM 优雅退出、流式错误捕获
+- 兼容：`/v1/*` 增加 CORS 支持，浏览器客户端可直接使用
+- 数据：`/admin/status` 返回版本与监听信息；`/health` 返回版本号
+
+### v1.0.0
+
+- 首个版本
 
 ## 目录结构
 
@@ -67,5 +92,3 @@ vendor\marvis-plugin\        腾讯 Marvis 协议实现（源自 magpie-marvis-2
 
 协议实现来自 `magpie-marvis-2api`（MIT License），见 `vendor/marvis-plugin/LICENSE` 与 `THIRD-PARTY.md`。
 本仓库代码同为 MIT，见 [LICENSE](LICENSE)。
-
-仅供个人学习与自用，请遵守腾讯的服务条款。
