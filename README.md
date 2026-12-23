@@ -66,6 +66,13 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.3
 
 ## 更新日志
 
+### v1.5.0
+
+- 新增「自动出口（推荐）」开关（默认开）：代理池留空时，自动探测本机已运行的 HTTP 代理（7890/7891/7897/10809 等常见端口，CONNECT 实测可用才采用）
+- 探不到本机代理时，自动用内置 mihomo 内核 + 本机 Clash 订阅/配置文件（FlClash、Clash Verge、~/.config/clash 等目录，或 config.json 的 clashProfile）拉起本地出口，节点全部进池
+- 撞风控（429 / 4100404 / 5xx / 网络错误）时自动通过 mihomo API 切换下一个节点换出口 IP
+- 内置 mihomo 内核与 geoip/geosite 数据（vendor\mihomo），安装后即可用，无需另装代理软件
+
 ### v1.4.3
 
 - 「上游代理」改为「上游代理池」：一行一个 HTTP 代理，留空 = 直连

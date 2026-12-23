@@ -1,6 +1,6 @@
 ; Inno Setup script for Marvis Proxy
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.3"
+  #define MyAppVersion "1.5.0"
 #endif
 #define MyAppName "Marvis Proxy"
 #define MyAppPublisher "Marvis Proxy contributors"
@@ -37,6 +37,7 @@ Source: "..\server\server.mjs"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "..\server\browser-login.mjs"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "..\runtime\node.exe"; DestDir: "{app}\runtime"; Flags: ignoreversion
 Source: "..\vendor\marvis-plugin\*"; DestDir: "{app}\vendor\marvis-plugin"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\vendor\mihomo\*"; DestDir: "{app}\vendor\mihomo"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 

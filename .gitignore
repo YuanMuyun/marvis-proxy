@@ -7,3 +7,4 @@ accounts.json
 config.json
 runtime/node.exe
 tools/
+vendor/mihomo/

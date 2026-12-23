@@ -2,9 +2,11 @@
 // Bundles marvis-plugin (MIT) under vendor/marvis-plugin. Data dir: %APPDATA%\MarvisProxy
 import http from "node:http"
 import net from "node:net"
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, appendFileSync, statSync } from "node:fs"
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, appendFileSync, statSync, readdirSync } from "node:fs"
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { join } from "node:path"
+import { join, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
+import { spawn } from "node:child_process"
 import { homedir } from "node:os"
 import { loaderHook } from "../vendor/marvis-plugin/src/hooks/loader.mjs"
 import { refreshHook } from "../vendor/marvis-plugin/src/hooks/refresh.mjs"
@@ -13,7 +15,7 @@ import { newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/de
 import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
-const VERSION = "1.4.3"
+const VERSION = "1.5.0"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -103,6 +105,8 @@ function loadConfig() {
     if (cleaned.length !== cfg.proxies.length) { cfg.proxies = cleaned; changed = true }
   }
   if (cfg.proxy !== undefined) { delete cfg.proxy; changed = true }
+  if (typeof cfg.autoProxy !== "boolean") { cfg.autoProxy = true; changed = true }
+  if (typeof cfg.clashProfile !== "string") { cfg.clashProfile = ""; changed = true }
   if (changed) atomicWriteJson(CONFIG_FILE, cfg)
   if (cfg.apiKey) lastGoodApiKey = cfg.apiKey
   // 环境变量只覆盖本次运行的监听参数，不回写 config.json（测试实例不会污染用户配置）
@@ -192,15 +196,218 @@ function startProxySwitcher(port, pool) {
   }
 }
 
-function startProxyPool() {
-  if (!cfg.proxies || !cfg.proxies.length) return
+// ── 自动出口：没有手填代理时，自动探测本机代理 / 拉起本机 Clash 订阅节点 ──
+const __dirname = dirname(fileURLToPath(import.meta.url))
+let mihomoProc = null
+let mihomoCtl = null
+let mihomoStarting = null
+
+function connectTest(host, port, target, timeoutMs = 900) {
+  return new Promise((resolve) => {
+    let done = false
+    const sock = net.connect(port, host)
+    const finish = (ok) => { if (done) return; done = true; clearTimeout(timer); try { sock.destroy() } catch {}; resolve(ok) }
+    const timer = setTimeout(() => finish(false), timeoutMs)
+    sock.on("connect", () => sock.write("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"))
+    sock.on("data", (b) => finish(/^HTTP\/1\.[01] 200/.test(b.toString("latin1"))))
+    sock.on("error", () => finish(false))
+    sock.on("close", () => finish(false))
+  })
+}
+
+async function discoverLocalProxies() {
+  const ports = [7890, 7891, 7892, 7897, 7899, 10808, 10809, 1080, 2080, 8080]
+  const found = []
+  for (const p of ports) {
+    if (await connectTest("127.0.0.1", p, "yybadaccess.3g.qq.com:443", 700)) found.push("http://127.0.0.1:" + p)
+  }
+  return found
+}
+
+function freePort() {
+  return new Promise((resolve) => {
+    const s = net.createServer()
+    s.on("error", () => resolve(0))
+    s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)) })
+  })
+}
+
+function findMihomo() {
+  const cands = [
+    process.env.MARVIS_MIHOMO,
+    join(__dirname, "..", "vendor", "mihomo", "mihomo.exe"),
+    join(__dirname, "..", "vendor", "mihomo", "mihomo-windows-amd64-compatible.exe"),
+  ].filter(Boolean)
+  for (const p of cands) { try { if (existsSync(p)) return p } catch {} }
+  return null
+}
+
+function findClashProfile() {
+  const cands = []
+  if (cfg.clashProfile) cands.push(cfg.clashProfile)
+  if (process.env.MARVIS_CLASH_PROFILE) cands.push(process.env.MARVIS_CLASH_PROFILE)
+  const appdata = process.env.APPDATA || ""
+  const dirs = [
+    join(appdata, "com.follow", "clash", "profiles"),
+    join(appdata, "io.github.clash-verge-rev.clash-verge-rev", "profiles"),
+    join(appdata, "clash-verge", "profiles"),
+    join(homedir(), ".config", "clash", "profiles"),
+    join(homedir(), ".config", "mihomo", "profiles"),
+  ]
+  for (const d of dirs) {
+    try {
+      for (const f of readdirSync(d)) {
+        if (/\.ya?ml$/i.test(f) && !/\.bak/i.test(f)) cands.push(join(d, f))
+      }
+    } catch {}
+  }
+  const ranked = []
+  for (const p of cands) {
+    try {
+      const st = statSync(p)
+      if (!st.isFile()) continue
+      const txt = readFileSync(p, "utf8")
+      if (!/^proxies:/m.test(txt)) continue
+      ranked.push({ p, mtime: st.mtimeMs })
+    } catch {}
+  }
+  ranked.sort((a, b) => b.mtime - a.mtime)
+  return ranked.length ? ranked[0].p : null
+}
+
+function buildMihomoConfig(profilePath) {
+  let txt = ""
+  try { txt = readFileSync(profilePath, "utf8") } catch { return null }
+  const lines = txt.split(/\r?\n/)
+  const s = lines.findIndex((l) => /^proxies:/.test(l))
+  if (s < 0) return null
+  let e = lines.findIndex((l, i) => i > s && /^[a-zA-Z][a-zA-Z0-9-]*:/.test(l))
+  if (e < 0) e = lines.length
+  const block = lines.slice(s, e).join("\n").replace(/\s+$/, "")
+  const names = []
+  for (const l of lines.slice(s, e)) {
+    const m = /^\s+-\s+name:\s*(.+?)\s*$/.exec(l)
+    if (m) names.push(m[1].replace(/^['"]|['"]$/g, ""))
+  }
+  if (!names.length) return null
+  return { names, block }
+}
+
+function stopMihomo() {
+  try { if (mihomoProc && !mihomoProc.killed) mihomoProc.kill() } catch {}
+  mihomoProc = null
+  try { const pidFile = join(DATA_DIR, "mihomo.pid"); if (existsSync(pidFile)) unlinkSync(pidFile) } catch {}
+}
+
+function killStaleMihomo() {
+  try {
+    const pidFile = join(DATA_DIR, "mihomo.pid")
+    if (!existsSync(pidFile)) return
+    const pid = Number(readFileSync(pidFile, "utf8").trim())
+    if (pid > 0) { try { process.kill(pid); log("[proxy] 结束上次残留的 mihomo pid=" + pid) } catch {} }
+    unlinkSync(pidFile)
+  } catch {}
+}
+
+async function startAutoMihomo() {
+  if (mihomoCtl) return mihomoCtl
+  if (mihomoStarting) return mihomoStarting
+  killStaleMihomo()
+  mihomoStarting = (async () => {
+    const exe = findMihomo()
+    if (!exe) { log("[proxy] 自动出口：未找到 mihomo 内核（vendor/mihomo/mihomo.exe）"); return null }
+    const prof = findClashProfile()
+    if (!prof) { log("[proxy] 自动出口：未找到可用的 Clash 订阅/配置文件"); return null }
+    const built = buildMihomoConfig(prof)
+    if (!built) { log("[proxy] 自动出口：" + prof + " 里没有解析到节点"); return null }
+    const mixedPort = await freePort()
+    const ctrlPort = await freePort()
+    if (!mixedPort || !ctrlPort) { log("[proxy] 自动出口：找不到空闲端口"); return null }
+    const dir = join(DATA_DIR, "mihomo")
+    mkdirSync(dir, { recursive: true })
+    const geoDir = dirname(exe)
+    for (const gf of ["geoip.metadb", "geosite.dat", "ASN.mmdb", "Country.mmdb"]) {
+      try { if (existsSync(join(geoDir, gf))) writeFileSync(join(dir, gf), readFileSync(join(geoDir, gf))) } catch {}
+    }
+    const cfgText = [
+      "mixed-port: " + mixedPort,
+      "allow-lan: false",
+      "mode: rule",
+      "log-level: warning",
+      "ipv6: false",
+      "external-controller: 127.0.0.1:" + ctrlPort,
+      'secret: ""',
+      built.block,
+      "proxy-groups:",
+      "  - name: MARVIS",
+      "    type: select",
+      "    proxies:",
+      ...built.names.map((n) => "      - " + JSON.stringify(n)),
+      "rules:",
+      "  - MATCH,MARVIS",
+      "",
+    ].join("\n")
+    writeFileSync(join(dir, "config.yaml"), cfgText)
+    try {
+      mihomoProc = spawn(exe, ["-d", dir, "-f", join(dir, "config.yaml")], { stdio: "ignore", windowsHide: true })
+      mihomoProc.on("exit", (code) => { log("[proxy] mihomo 退出 code=" + code); mihomoCtl = null })
+      mihomoProc.on("error", (e) => log("[proxy] mihomo 启动失败 :: " + (e && e.message || e)))
+      try { writeFileSync(join(DATA_DIR, "mihomo.pid"), String(mihomoProc.pid || "")) } catch {}
+    } catch (e) { log("[proxy] mihomo 启动异常 :: " + (e && e.message || e)); return null }
+    let ready = false
+    for (let i = 0; i < 20 && !ready; i++) {
+      await new Promise((r) => setTimeout(r, 400))
+      try {
+        const r = await fetch("http://127.0.0.1:" + ctrlPort + "/version", { signal: AbortSignal.timeout(1500) })
+        ready = r.ok
+      } catch {}
+    }
+    if (!ready) { log("[proxy] mihomo API 未就绪，放弃自动出口"); try { mihomoProc && mihomoProc.kill() } catch {} ; mihomoProc = null; return null }
+    let idx = 0
+    mihomoCtl = {
+      mixedPort, ctrlPort, nodes: built.names,
+      async rotate() {
+        if (built.names.length < 2) return
+        idx = (idx + 1) % built.names.length
+        const name = built.names[idx]
+        try {
+          await fetch("http://127.0.0.1:" + ctrlPort + "/proxies/MARVIS", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }), signal: AbortSignal.timeout(3000) })
+          log("[proxy] mihomo 切换节点 -> " + name)
+        } catch (e) { log("[proxy] mihomo 切换节点失败 :: " + (e && e.message || e)) }
+      },
+    }
+    log("[proxy] 自动出口已就绪：mihomo 127.0.0.1:" + mixedPort + "，节点 " + built.names.length + " 个（" + built.names.join(", ") + "），来源 " + prof)
+    return mihomoCtl
+  })()
+  try { return await mihomoStarting } finally { mihomoStarting = null }
+}
+
+async function startProxyPool() {
   let u = null
   try { u = new URL(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "") } catch {}
-  if (!u || (u.hostname !== "127.0.0.1" && u.hostname !== "localhost") || !u.port) {
-    log("[proxy] 代理池已配置，但未通过 --use-env-proxy 指向本地切换器（env HTTPS_PROXY 不是 127.0.0.1:port）")
+  const isLocal = u && (u.hostname === "127.0.0.1" || u.hostname === "localhost") && u.port
+  if (!isLocal) {
+    if (cfg.proxies && cfg.proxies.length) log("[proxy] 代理池已配置，但未通过 --use-env-proxy 指向本地切换器（env HTTPS_PROXY 不是 127.0.0.1:port）")
     return
   }
-  proxySwitcher = startProxySwitcher(Number(u.port), cfg.proxies)
+  const swPort = Number(u.port)
+  let pool = cfg.proxies.slice()
+  if (!pool.length && cfg.autoProxy !== false) {
+    pool = await discoverLocalProxies()
+    if (pool.length) log("[proxy] 自动发现本机代理 " + pool.length + " 个：" + pool.join(", "))
+  }
+  if (!pool.length && cfg.autoProxy !== false) {
+    const mh = await startAutoMihomo()
+    if (mh) pool = ["http://127.0.0.1:" + mh.mixedPort]
+  }
+  if (!pool.length) { log("[proxy] 没有可用的上游代理，直接连接"); return }
+  proxySwitcher = startProxySwitcher(swPort, pool)
+  if (mihomoCtl && proxySwitcher) {
+    const origRotate = proxySwitcher.rotate.bind(proxySwitcher)
+    const origCurrent = proxySwitcher.current.bind(proxySwitcher)
+    proxySwitcher.rotate = () => { mihomoCtl.rotate(); return origRotate() }
+    proxySwitcher.current = () => ({ host: "mihomo", port: mihomoCtl.mixedPort })
+  }
 }
 
 function ensureAdminToken() {
@@ -677,8 +884,9 @@ server.on("error", (e) => {
 server.on("clientError", (e, socket) => { try { socket.destroy() } catch {} })
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
-  process.on(sig, () => { log("[exit] " + sig); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 800).unref() })
+  process.on(sig, () => { log("[exit] " + sig); stopMihomo(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 800).unref() })
 }
+process.on("exit", () => { stopMihomo() })
 
 server.listen(cfg.port, cfg.host, () => {
   log("marvis-proxy " + VERSION + " listening on " + cfg.host + ":" + cfg.port + " accounts=" + acctKeys().length + " data=" + DATA_DIR)

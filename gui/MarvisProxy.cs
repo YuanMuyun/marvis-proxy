@@ -14,8 +14,8 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.4.3.0")]
-[assembly: AssemblyFileVersion("1.4.3.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 [assembly: AssemblyTitle("Marvis Proxy")]
 [assembly: AssemblyProduct("Marvis Proxy")]
 
@@ -23,7 +23,7 @@ namespace MarvisProxy
 {
     public class MainForm : Form
     {
-    const string AppVersion = "1.4.3";
+    const string AppVersion = "1.5.0";
         static readonly string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string NodeExe = Path.Combine(ExeDir, @"runtime\node.exe");
         static readonly string ServerJs = Path.Combine(ExeDir, @"server\server.mjs");
@@ -42,10 +42,12 @@ namespace MarvisProxy
 
         Label lblStatus;
         TextBox txtBase, txtKey, txtModels, txtLog, txtPort, txtProxy;
-        CheckBox chkAutoStart;
+        CheckBox chkAutoStart, chkAutoProxy;
         NotifyIcon tray;
         bool exiting = false;
         bool suppressAutoStart = false;
+        bool suppressAutoProxy = false;
+        bool autoProxy = true;
         string publicBaseUrl = "";
         List<string> proxies = new List<string>();
         List<string> models = new List<string>();
@@ -155,6 +157,7 @@ namespace MarvisProxy
             txtProxy = new TextBox(); txtProxy.Location = new Point(16, 326); txtProxy.Size = new Size(420, 54); txtProxy.Multiline = true; txtProxy.ScrollBars = ScrollBars.Vertical; Controls.Add(txtProxy);
             btnApplyProxy = new Button(); btnApplyProxy.Text = "保存代理"; btnApplyProxy.Location = new Point(440, 326); btnApplyProxy.Size = new Size(80, 25); btnApplyProxy.Click += (s, e) => ApplyProxy(); Controls.Add(btnApplyProxy);
             btnClearProxy = new Button(); btnClearProxy.Text = "直连"; btnClearProxy.Location = new Point(524, 326); btnClearProxy.Size = new Size(100, 25); btnClearProxy.Click += (s, e) => { txtProxy.Text = ""; ApplyProxy(); }; Controls.Add(btnClearProxy);
+            chkAutoProxy = new CheckBox(); chkAutoProxy.Text = "自动出口（推荐）"; chkAutoProxy.Location = new Point(440, 356); chkAutoProxy.Size = new Size(184, 22); chkAutoProxy.CheckedChanged += (s, e) => { if (suppressAutoProxy) return; autoProxy = chkAutoProxy.Checked; try { SaveConfigPartial(new Dictionary<string, object> { { "autoProxy", autoProxy } }); } catch { } RestartServer(); UpdateStatus(); }; Controls.Add(chkAutoProxy);
 
             btnStart = new Button(); btnStart.Text = "启动服务"; btnStart.Location = new Point(16, 400); btnStart.Size = new Size(100, 30); btnStart.Click += (s, e) => { StartServer(); UpdateStatus(); }; Controls.Add(btnStart);
             btnStop = new Button(); btnStop.Text = "停止服务"; btnStop.Location = new Point(124, 400); btnStop.Size = new Size(100, 30); btnStop.Click += (s, e) => { StopServer(); UpdateStatus(); }; Controls.Add(btnStop);
@@ -271,6 +274,10 @@ namespace MarvisProxy
                             string pv = Convert.ToString(d["proxy"]);
                             if (!string.IsNullOrEmpty(pv)) proxies.Add(pv.Trim());
                         }
+                        if (d.ContainsKey("autoProxy") && d["autoProxy"] != null)
+                        {
+                            try { autoProxy = Convert.ToBoolean(d["autoProxy"]); } catch { }
+                        }
                         if (d.ContainsKey("models") && d["models"] != null)
                         {
                             System.Collections.IEnumerable arr = d["models"] as System.Collections.IEnumerable;
@@ -298,6 +305,7 @@ namespace MarvisProxy
             if (txtModels != null) txtModels.Text = string.Join("\r\n", models.ToArray());
             EnsureAutoStartPath();
             if (chkAutoStart != null) { suppressAutoStart = true; chkAutoStart.Checked = AutoStartEnabled(); suppressAutoStart = false; }
+            if (chkAutoProxy != null) { suppressAutoProxy = true; chkAutoProxy.Checked = autoProxy; suppressAutoProxy = false; }
             UpdateBaseUrl();
         }
 
@@ -381,6 +389,7 @@ namespace MarvisProxy
             if (!d.ContainsKey("publicBaseUrl")) d["publicBaseUrl"] = publicBaseUrl;
             if (!d.ContainsKey("models")) d["models"] = models;
             if (!d.ContainsKey("proxies")) d["proxies"] = proxies.ToArray();
+            if (!d.ContainsKey("autoProxy")) d["autoProxy"] = autoProxy;
             if (d.ContainsKey("proxy")) d.Remove("proxy");
             string tmpFile = ConfigFile + ".tmp";
             File.WriteAllText(tmpFile, json.Serialize(d), new UTF8Encoding(false));
@@ -709,7 +718,8 @@ namespace MarvisProxy
             {
                 Directory.CreateDirectory(DataDir);
                 string srvArgs = "\"" + ServerJs + "\"";
-                if (proxies.Count > 0) srvArgs = "--use-env-proxy " + srvArgs;
+                bool autoOn = chkAutoProxy == null || chkAutoProxy.Checked;
+                if (proxies.Count > 0 || autoOn) srvArgs = "--use-env-proxy " + srvArgs;
                 ProcessStartInfo psi = new ProcessStartInfo(NodeExe, srvArgs);
                 psi.WorkingDirectory = ExeDir;
                 psi.UseShellExecute = false;
@@ -721,7 +731,7 @@ namespace MarvisProxy
                 // 监听地址与密钥以窗口内状态为准，不依赖服务端读文件的时序
                 psi.EnvironmentVariables["MARVIS_PROXY_HOST"] = host;
                 psi.EnvironmentVariables["MARVIS_PROXY_API_KEY"] = apiKey;
-                if (proxies.Count > 0)
+                if (proxies.Count > 0 || autoOn)
                 {
                     // 指向服务端自带的本地 CONNECT 切换器（它按代理池轮换出口，撞风控时自动换下一个）
                     int swPort = port < 65535 ? port + 1 : port - 1;
