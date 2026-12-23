@@ -15,7 +15,7 @@ import { newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/de
 import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
-const VERSION = "1.5.0"
+const VERSION = "1.5.1"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -887,6 +887,18 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => { log("[exit] " + sig); stopMihomo(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 800).unref() })
 }
 process.on("exit", () => { stopMihomo() })
+
+// GUI 退出后（哪怕被强杀）服务也要跟着停：监控父进程存活
+const PARENT_PID = Number(process.env.MARVIS_PARENT_PID || 0)
+if (PARENT_PID > 0) {
+  setInterval(() => {
+    try { process.kill(PARENT_PID, 0) } catch {
+      log("[watchdog] GUI 已退出，自动关闭服务")
+      stopMihomo()
+      process.exit(0)
+    }
+  }, 3000).unref()
+}
 
 server.listen(cfg.port, cfg.host, () => {
   log("marvis-proxy " + VERSION + " listening on " + cfg.host + ":" + cfg.port + " accounts=" + acctKeys().length + " data=" + DATA_DIR)

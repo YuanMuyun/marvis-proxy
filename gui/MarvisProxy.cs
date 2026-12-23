@@ -14,8 +14,8 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
+[assembly: AssemblyFileVersion("1.5.1.0")]
 [assembly: AssemblyTitle("Marvis Proxy")]
 [assembly: AssemblyProduct("Marvis Proxy")]
 
@@ -23,7 +23,7 @@ namespace MarvisProxy
 {
     public class MainForm : Form
     {
-    const string AppVersion = "1.5.0";
+    const string AppVersion = "1.5.1";
         static readonly string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string NodeExe = Path.Combine(ExeDir, @"runtime\node.exe");
         static readonly string ServerJs = Path.Combine(ExeDir, @"server\server.mjs");
@@ -728,6 +728,7 @@ namespace MarvisProxy
                 psi.RedirectStandardError = true;
                 psi.EnvironmentVariables["MARVIS_ADMIN_TOKEN"] = adminToken;
                 psi.EnvironmentVariables["MARVIS_PROXY_DATA"] = DataDir;
+                psi.EnvironmentVariables["MARVIS_PARENT_PID"] = Process.GetCurrentProcess().Id.ToString();
                 // 监听地址与密钥以窗口内状态为准，不依赖服务端读文件的时序
                 psi.EnvironmentVariables["MARVIS_PROXY_HOST"] = host;
                 psi.EnvironmentVariables["MARVIS_PROXY_API_KEY"] = apiKey;
@@ -760,6 +761,27 @@ namespace MarvisProxy
             try { if (proc != null && !proc.HasExited) { proc.Kill(); proc.WaitForExit(2000); } } catch { }
             proc = null;
             KillServerProcesses();
+            KillMihomo();
+        }
+
+        void KillMihomo()
+        {
+            try
+            {
+                using (System.Management.ManagementObjectSearcher searcher = new System.Management.ManagementObjectSearcher("SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'mihomo.exe'"))
+                {
+                    foreach (System.Management.ManagementObject mo in searcher.Get())
+                    {
+                        string exe = Convert.ToString(mo["ExecutablePath"]);
+                        if (exe == null) continue;
+                        if (exe.StartsWith(ExeDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { Process.GetProcessById(Convert.ToInt32(mo["ProcessId"])).Kill(); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
         }
 
         void KillServerProcesses()
