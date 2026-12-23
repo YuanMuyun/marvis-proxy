@@ -1,11 +1,22 @@
 # Marvis Proxy
 
+[![Latest release](https://img.shields.io/github/v/release/YuanMuyun/marvis-proxy?label=release&color=2ea44f)](https://github.com/YuanMuyun/marvis-proxy/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/YuanMuyun/marvis-proxy/total?label=downloads&color=blue)](https://github.com/YuanMuyun/marvis-proxy/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows-0078d4)](https://github.com/YuanMuyun/marvis-proxy/releases/latest)
+[![Stars](https://img.shields.io/github/stars/YuanMuyun/marvis-proxy?style=flat)](https://github.com/YuanMuyun/marvis-proxy)
+
+> 一行特性：**在自己的电脑上，把腾讯 Marvis 变成任何软件都能连的 OpenAI 兼容 API。**
+
 把腾讯 Marvis（手机/PC 客户端里用的那个模型）变成本机的 **OpenAI 兼容 API**，给任何支持自定义 OpenAI 接口的软件用（Cherry Studio、ChatBox、OpenWebUI、LobeChat、DSH、DSH Go……）。
+
+![Marvis Proxy 界面](docs/screenshot.png)
 
 - 一个 Windows 桌面小窗口：启动/停止服务、显示 Base URL 与 API Key、登录账号、看日志
 - 支持 **QQ 登录 / 微信登录**（点按钮弹出专用浏览器窗口，扫码授权完成后自动完成登录并关闭窗口）
-- 流式输出（SSE）+ 非流式，自动账号轮换，token 过期自动刷新
-- **默认只监听本机 127.0.0.1**；需要给手机等其他设备用时，在窗口里勾选「允许局域网访问」
+- 流式输出（SSE）+ 非流式，自动账号轮换（多账号时某个账号 429/失效自动切下一个），token 过期自动刷新
+- **不退软件就不停服**：点 X 是最小化到托盘；彻底退出（右键托盘 → 退出）会连同服务一起停掉，不留后台孤儿进程
+- **自动出口**（默认开）：没有手动代理也能用内置 mihomo + 本机 Clash 订阅节点做上游出口，撞风控（429 / 4100404 / 5xx）自动换节点换 IP
+- **默认只监听本机 127.0.0.1**；需要给手机等其他设备用时，点窗口里的「局域网访问」开关（同一网络，手机开热点让电脑连上即可）
 - 不依赖 magpie、不依赖 Marvis 客户端
 
 ## 安装
@@ -14,7 +25,7 @@
 2. 启动 **Marvis Proxy**
 3. 点 **QQ 登录** 或 **微信登录**：自动弹出一个专用浏览器窗口 → 在窗口里扫码/授权 → 授权完成后程序自动抓取回调地址、换取登录态、关闭窗口，窗口里显示「登录成功」
 4. 窗口顶部会显示 `Base URL`（形如 `http://127.0.0.1:3426/v1`）和 `API Key`，复制给其他软件即可
-5. 其他设备（手机、局域网内另一台电脑）要用：先勾选窗口里的 **「允许局域网访问」**，Base URL 会变成 `http://<本机局域网 IP>:3426/v1`，在手机浏览器/客户端里填这个地址和同一个 API Key；Windows 防火墙首次会弹窗，允许即可
+5. 其他设备（手机、局域网内另一台电脑）要用：点窗口里的 **「局域网访问」** 开关打开，Base URL 会变成 `http://<本机局域网 IP>:3426/v1`，在手机浏览器/客户端里填这个地址和同一个 API Key；Windows 防火墙首次会弹窗，允许即可。手机走流量时：手机开热点 → 电脑连这个热点 → 用窗口里「手机用 <IP>（WLAN）」这个地址（窗口有「复制接入信息」按钮）
 
 ## 接口
 
@@ -33,7 +44,7 @@
 
 ## 安全说明
 
-- **默认监听 `127.0.0.1:3426`**，只有本机能访问；旧版本升级后若 `config.json` 里没有 `host` 字段，会沿用旧行为监听 `0.0.0.0`，在窗口里取消勾选「允许局域网访问」即可收回到本机
+- **默认监听 `127.0.0.1:3426`**，只有本机能访问；旧版本升级后若 `config.json` 里没有 `host` 字段，会沿用旧行为监听 `0.0.0.0`，在窗口里把「局域网访问」开关关掉即可收回到本机
 - `API Key` 是本机访问密钥，不是腾讯账号密码；泄露后可在 `%APPDATA%\MarvisProxy\config.json` 里改 `apiKey` 后重启
 - 管理接口 `/admin/*` 仅本机回环可用，并用 `x-admin-token`（`%APPDATA%\MarvisProxy\admin.token`，首次启动自动生成）做恒定时间比较；窗口每次启动读同一个 token，不会出现「GUI 换了 token 与旧服务不匹配」的 403
 - 账号凭据存在 `%APPDATA%\MarvisProxy\accounts.json`，不要分享这个文件
