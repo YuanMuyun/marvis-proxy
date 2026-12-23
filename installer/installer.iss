@@ -1,6 +1,6 @@
 ; Inno Setup script for Marvis Proxy
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.3"
+  #define MyAppVersion "1.1.4"
 #endif
 #define MyAppName "Marvis Proxy"
 #define MyAppPublisher "Marvis Proxy contributors"
@@ -33,6 +33,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "..\dist\MarvisProxy.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\server\server.mjs"; DestDir: "{app}\server"; Flags: ignoreversion
+Source: "..\server\browser-login.mjs"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "..\runtime\node.exe"; DestDir: "{app}\runtime"; Flags: ignoreversion
 Source: "..\vendor\marvis-plugin\*"; DestDir: "{app}\vendor\marvis-plugin"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion

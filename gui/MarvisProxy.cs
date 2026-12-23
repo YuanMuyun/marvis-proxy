@@ -14,8 +14,8 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.1.3.0")]
-[assembly: AssemblyFileVersion("1.1.3.0")]
+[assembly: AssemblyVersion("1.1.4.0")]
+[assembly: AssemblyFileVersion("1.1.4.0")]
 [assembly: AssemblyTitle("Marvis Proxy")]
 [assembly: AssemblyProduct("Marvis Proxy")]
 
@@ -23,7 +23,7 @@ namespace MarvisProxy
 {
     public class MainForm : Form
     {
-    const string AppVersion = "1.1.3";
+    const string AppVersion = "1.1.4";
         static readonly string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string NodeExe = Path.Combine(ExeDir, @"runtime\node.exe");
         static readonly string ServerJs = Path.Combine(ExeDir, @"server\server.mjs");
@@ -37,20 +37,18 @@ namespace MarvisProxy
         string adminToken = "";
         string host = "127.0.0.1";
         int port = 3426;
-        string pendingState = "";
-        string pendingType = "QC";
         System.Windows.Forms.Timer timer;
         int tickCount = 0;
         bool suppressLanEvent = false;
 
         Label lblStatus;
-        TextBox txtBase, txtKey, txtModels, txtLog, txtPaste, txtAccounts;
+        TextBox txtBase, txtKey, txtModels, txtLog, txtAccounts;
         CheckBox chkLan;
-        Button btnStart, btnStop, btnCopyBase, btnCopyKey, btnOpenLog, btnRefresh, btnQq, btnWx, btnFinish, btnOpenData;
+        Button btnStart, btnStop, btnCopyBase, btnCopyKey, btnOpenLog, btnRefresh, btnQq, btnWx, btnCancelLogin, btnOpenData;
+        Label lblLogin;
         readonly object logLock = new object();
         string lastLogText = "";
-        string lastClipboard = "";
-        bool loginPending = false;
+        bool loginPolling = false;
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
 
         public MainForm()
@@ -112,11 +110,11 @@ namespace MarvisProxy
             btnOpenLog = new Button(); btnOpenLog.Text = "打开日志"; btnOpenLog.Location = new Point(340, 274); btnOpenLog.Size = new Size(100, 30); btnOpenLog.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("notepad.exe", "\"" + LogFile + "\""); } catch { } }; Controls.Add(btnOpenLog);
             btnOpenData = new Button(); btnOpenData.Text = "数据目录"; btnOpenData.Location = new Point(448, 274); btnOpenData.Size = new Size(100, 30); btnOpenData.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("explorer.exe", DataDir); } catch { } }; Controls.Add(btnOpenData);
 
-            Label l5 = new Label(); l5.Text = "账号登录（QQ / 微信，浏览器完成授权后把地址栏整条粘贴到下面再点「完成登录」）"; l5.Location = new Point(16, 316); l5.Size = new Size(608, 20); Controls.Add(l5);
+            Label l5 = new Label(); l5.Text = "账号登录（QQ / 微信，点按钮会弹出专用浏览器窗口，扫码授权完成后自动登录并关闭窗口）"; l5.Location = new Point(16, 316); l5.Size = new Size(608, 20); Controls.Add(l5);
             btnQq = new Button(); btnQq.Text = "QQ 登录"; btnQq.Location = new Point(16, 340); btnQq.Size = new Size(100, 30); btnQq.Click += (s, e) => BeginLogin("QC"); Controls.Add(btnQq);
             btnWx = new Button(); btnWx.Text = "微信登录"; btnWx.Location = new Point(124, 340); btnWx.Size = new Size(100, 30); btnWx.Click += (s, e) => BeginLogin("WX"); Controls.Add(btnWx);
-            txtPaste = new TextBox(); txtPaste.Location = new Point(232, 343); txtPaste.Size = new Size(290, 24); txtPaste.ScrollBars = ScrollBars.Horizontal; Controls.Add(txtPaste);
-            btnFinish = new Button(); btnFinish.Text = "完成登录"; btnFinish.Location = new Point(528, 340); btnFinish.Size = new Size(96, 30); btnFinish.Click += (s, e) => FinishLogin(); Controls.Add(btnFinish);
+            btnCancelLogin = new Button(); btnCancelLogin.Text = "取消登录"; btnCancelLogin.Location = new Point(232, 340); btnCancelLogin.Size = new Size(100, 30); btnCancelLogin.Click += (s, e) => CancelLogin(); Controls.Add(btnCancelLogin);
+            lblLogin = new Label(); lblLogin.Location = new Point(340, 344); lblLogin.Size = new Size(284, 30); lblLogin.ForeColor = Color.DimGray; lblLogin.Text = ""; Controls.Add(lblLogin);
 
             Label l6 = new Label(); l6.Text = "已登录账号"; l6.Location = new Point(16, 382); l6.Size = new Size(200, 20); Controls.Add(l6);
             txtAccounts = new TextBox(); txtAccounts.Location = new Point(16, 404); txtAccounts.Size = new Size(608, 60); txtAccounts.Multiline = true; txtAccounts.ReadOnly = true; txtAccounts.ScrollBars = ScrollBars.Vertical; Controls.Add(txtAccounts);
@@ -125,11 +123,10 @@ namespace MarvisProxy
             txtLog = new TextBox(); txtLog.Location = new Point(16, 494); txtLog.Size = new Size(608, 150); txtLog.Multiline = true; txtLog.ReadOnly = true; txtLog.ScrollBars = ScrollBars.Vertical; txtLog.Font = new Font("Consolas", 8.5F); Controls.Add(txtLog);
 
             LoadConfig();
-            try { if (Clipboard.ContainsText()) lastClipboard = Clipboard.GetText().Trim(); } catch { }
 
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 1500;
-            timer.Tick += (s, e) => { UpdateStatus(); RefreshLog(); TryClipboardLogin(); };
+            timer.Tick += (s, e) => { UpdateStatus(); RefreshLog(); PollLoginStatus(); };
             timer.Start();
 
             FormClosing += (s, e) => { StopServer(); };
@@ -366,56 +363,69 @@ namespace MarvisProxy
 
         void BeginLogin(string type)
         {
-            pendingType = type;
             string resp = Http("POST", "http://127.0.0.1:" + port + "/admin/login/start", "{\"loginType\":\"" + type + "\"}", true);
             try
             {
                 Dictionary<string, object> d = json.Deserialize<Dictionary<string, object>>(resp);
-                if (d != null && d.ContainsKey("url"))
+                if (d != null && d.ContainsKey("ok") && Convert.ToBoolean(d["ok"]))
                 {
-                    pendingState = Convert.ToString(d["state"]);
-                    loginPending = true;
-                    string url = Convert.ToString(d["url"]);
-                    Process.Start(url);
-                    lblStatus.Text = "状态：已打开授权页。授权后浏览器地址栏整条地址按 Ctrl+C 复制即可自动完成登录（也可粘贴后点「完成登录」）";
+                    loginPolling = true;
+                    btnQq.Enabled = false;
+                    btnWx.Enabled = false;
+                    lblLogin.ForeColor = Color.DimGray;
+                    lblLogin.Text = "正在打开专用浏览器窗口…";
                 }
-                else lblStatus.Text = "登录启动失败：" + resp;
+                else
+                {
+                    string msg = "";
+                    try { Dictionary<string, object> e = (Dictionary<string, object>)d["error"]; msg = Convert.ToString(e["message"]); } catch { }
+                    lblLogin.ForeColor = Color.Firebrick;
+                    lblLogin.Text = "登录启动失败：" + (msg.Length > 0 ? msg : resp);
+                }
             }
-            catch { lblStatus.Text = "登录启动失败：" + resp; }
+            catch { lblLogin.ForeColor = Color.Firebrick; lblLogin.Text = "登录启动失败：" + resp; }
         }
 
-        void TryClipboardLogin()
+        void CancelLogin()
         {
+            if (!loginPolling) return;
+            Http("POST", "http://127.0.0.1:" + port + "/admin/login/cancel", "{}", true);
+            lblLogin.ForeColor = Color.DimGray;
+            lblLogin.Text = "正在取消登录…";
+        }
+
+        void PollLoginStatus()
+        {
+            if (!loginPolling) return;
+            string resp = Http("GET", "http://127.0.0.1:" + port + "/admin/login/status", null, true, 1500);
             try
             {
-                if (!loginPending) return;
-                if (!Clipboard.ContainsText()) return;
-                string clip = Clipboard.GetText().Trim();
-                if (clip.Length == 0 || clip == lastClipboard) return;
-                if (clip.IndexOf("yybadaccess.3g.qq.com", StringComparison.OrdinalIgnoreCase) < 0) return;
-                if (clip.IndexOf("code=", StringComparison.OrdinalIgnoreCase) < 0) return;
-                lastClipboard = clip;
-                txtPaste.Text = clip;
-                FinishLogin();
+                Dictionary<string, object> d = json.Deserialize<Dictionary<string, object>>(resp);
+                if (d == null || !d.ContainsKey("phase")) return;
+                string phase = Convert.ToString(d["phase"]);
+                string msg = d.ContainsKey("message") ? Convert.ToString(d["message"]) : "";
+                if (phase == "waiting")
+                {
+                    lblLogin.ForeColor = Color.DimGray;
+                    lblLogin.Text = "登录中：请在弹出的浏览器窗口里完成扫码/授权…";
+                    return;
+                }
+                loginPolling = false;
+                btnQq.Enabled = true;
+                btnWx.Enabled = true;
+                if (phase == "ok")
+                {
+                    lblLogin.ForeColor = Color.FromArgb(0, 128, 0);
+                    lblLogin.Text = msg.Length > 0 ? msg : "登录成功";
+                    LoadAccounts();
+                }
+                else if (phase == "fail" || phase == "cancelled")
+                {
+                    lblLogin.ForeColor = Color.Firebrick;
+                    lblLogin.Text = msg.Length > 0 ? msg : "登录失败";
+                }
             }
             catch { }
-        }
-
-        void FinishLogin()
-        {
-            string pasted = txtPaste.Text.Trim();
-            if (pasted.Length == 0) { lblStatus.Text = "请先把授权后浏览器地址栏的完整地址粘贴进来"; return; }
-            if (pasted.IndexOf("code=", StringComparison.OrdinalIgnoreCase) < 0) { lblStatus.Text = "粘贴的地址里没有 code= —— 请确认复制的是授权后跳转的完整地址"; return; }
-            string type = pendingType;
-            if (pasted.IndexOf("login_type=WX", StringComparison.OrdinalIgnoreCase) >= 0) type = "WX";
-            else if (pasted.IndexOf("login_type=QC", StringComparison.OrdinalIgnoreCase) >= 0) type = "QC";
-            string body = json.Serialize(new Dictionary<string, object> { { "loginType", type }, { "pasted", pasted }, { "state", pendingState } });
-            string resp = Http("POST", "http://127.0.0.1:" + port + "/admin/login/callback", body, true);
-            lblStatus.Text = resp.IndexOf("\"ok\":true") >= 0 ? "状态：登录成功" : "登录失败：" + resp;
-            loginPending = false;
-            pendingState = "";
-            txtPaste.Text = "";
-            LoadAccounts();
         }
 
         void LoadAccounts()

@@ -3,7 +3,7 @@
 把腾讯 Marvis（手机/PC 客户端里用的那个模型）变成本机的 **OpenAI 兼容 API**，给任何支持自定义 OpenAI 接口的软件用（Cherry Studio、ChatBox、OpenWebUI、LobeChat、DSH、DSH Go……）。
 
 - 一个 Windows 桌面小窗口：启动/停止服务、显示 Base URL 与 API Key、登录账号、看日志
-- 支持 **QQ 登录 / 微信登录**（浏览器授权后粘贴回调地址）
+- 支持 **QQ 登录 / 微信登录**（点按钮弹出专用浏览器窗口，扫码授权完成后自动完成登录并关闭窗口）
 - 流式输出（SSE）+ 非流式，自动账号轮换，token 过期自动刷新
 - **默认只监听本机 127.0.0.1**；需要给手机等其他设备用时，在窗口里勾选「允许局域网访问」
 - 不依赖 magpie、不依赖 Marvis 客户端
@@ -12,7 +12,7 @@
 
 1. 下载 Releases 里的 `MarvisProxy-Setup-x.y.z.exe` 安装（可选安装目录）
 2. 启动 **Marvis Proxy**
-3. 点 **QQ 登录** 或 **微信登录**：浏览器打开授权页 → 登录授权 → 浏览器停在 `yybadaccess.3g.qq.com/...marvis_oauth?login_type=...&code=...` 这个地址（页面可能显示无法访问，正常）→ 把地址栏整条复制，粘贴到窗口输入框 → 点「完成登录」
+3. 点 **QQ 登录** 或 **微信登录**：自动弹出一个专用浏览器窗口 → 在窗口里扫码/授权 → 授权完成后程序自动抓取回调地址、换取登录态、关闭窗口，窗口里显示「登录成功」
 4. 窗口顶部会显示 `Base URL`（形如 `http://127.0.0.1:3426/v1`）和 `API Key`，复制给其他软件即可
 5. 其他设备（手机、局域网内另一台电脑）要用：先勾选窗口里的 **「允许局域网访问」**，Base URL 会变成 `http://<本机局域网 IP>:3426/v1`，在手机浏览器/客户端里填这个地址和同一个 API Key；Windows 防火墙首次会弹窗，允许即可
 
@@ -65,6 +65,12 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.3
 `build.ps1` 会编译 `gui\MarvisProxy.cs` → `dist\MarvisProxy.exe`，并（如果装了 Inno Setup）生成 `dist\MarvisProxy-Setup-<version>.exe`。
 
 ## 更新日志
+
+### v1.1.4
+
+- 重写登录方式：`/admin/login/start` 由服务端自动拉起专用 Edge/Chrome 窗口（独立临时 profile + 随机 CDP 端口），轮询 `/json/list` 抓取回调地址（`marvis_oauth?...code=...`），自动换取登录态并关闭窗口；不再需要复制地址栏、剪贴板监听或粘贴回调地址（旧的 `/admin/login/callback` 端点已移除）
+- GUI：移除粘贴框与「完成登录」按钮，新增「取消登录」与登录状态提示；登录期间轮询 `/admin/login/status` 显示等待/成功/失败
+- 新增 `/admin/login/status` 与 `/admin/login/cancel` 管理端点
 
 ### v1.1.3
 

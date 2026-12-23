@@ -7,11 +7,12 @@ import { join } from "node:path"
 import { homedir } from "node:os"
 import { loaderHook } from "../vendor/marvis-plugin/src/hooks/loader.mjs"
 import { refreshHook } from "../vendor/marvis-plugin/src/hooks/refresh.mjs"
-import { authorizeUrl, parseCallback, pastedInputOf, stateOf, extractCode, deviceGuid } from "../vendor/marvis-plugin/src/marvis/login.mjs"
-import { createDeviceRegistry, newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/device.mjs"
+import { authorizeUrl, parseCallback, deviceGuid } from "../vendor/marvis-plugin/src/marvis/login.mjs"
+import { newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/device.mjs"
+import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
-const VERSION = "1.1.3"
+const VERSION = "1.1.4"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -208,8 +209,9 @@ function accountList() {
   })
 }
 
-// ---- login flow state (state -> guid) ----
-const pendingLogins = createDeviceRegistry({ ttlMs: 30 * 60_000 })
+// ---- login flow state ----
+let loginJob = null
+let loginCancel = null
 
 async function withProfile(acct, loginType) {
   try {
@@ -254,36 +256,51 @@ async function handleAdmin(req, res, url) {
     let body = {}
     try { body = JSON.parse(await readBody(req, 1024 * 1024)) } catch {}
     const type = body.loginType === "WX" ? "WX" : "QC"
+    if (loginJob && loginJob.phase === "waiting") return jsonRes(res, 409, { error: { message: "login already in progress" } })
     const guid = newDeviceGuid()
     const authUrl = authorizeUrl(type, guid)
     const state = stateOfUrl(authUrl) || guid
-    pendingLogins.remember(state, guid)
-    log("[login] start type=" + type)
-    return jsonRes(res, 200, { ok: true, state, url: authUrl, loginType: type })
-  }
-  if (req.method === "POST" && p === "/admin/login/callback") {
-    let body = {}
-    try { body = JSON.parse(await readBody(req, 1024 * 1024)) } catch {}
-    const type = body.loginType === "WX" ? "WX" : "QC"
-    const pasted = String(body.pasted || "").trim()
-    if (!pasted) return jsonRes(res, 400, { error: { message: "empty pasted text" } })
-    if (!extractCode(pasted)) return jsonRes(res, 400, { error: { message: "no code in pasted text" } })
-    const state = stateOf(pasted) || String(body.state || "")
-    const guid = pendingLogins.take(state) || (type === "WX" && /^[0-9a-f]{32}$/i.test(state) ? state : "")
-    if (!guid) return jsonRes(res, 400, { error: { message: "login session expired, start login again" } })
-    try {
-      let acct = await parseCallback(pasted, "", { loginType: type, guid })
-      acct = await withProfile({ ...acct, guid, loginType: acct.loginType || (type === "WX" ? "2" : "1") }, type)
-      const acc = toAccount(acct)
-      accounts[acc.metadata.openid] = acc
-      saveAccounts()
-      log("[login] ok label=" + acc.accountId)
-      return jsonRes(res, 200, { ok: true, account: { key: acc.metadata.openid, label: acc.accountId, expires: acc.expires } })
-    } catch (e) {
-      pendingLogins.remember(state, guid)
-      log("[login] fail :: " + String(e && e.message || e))
-      return jsonRes(res, 400, { error: { message: String(e && e.message || e) } })
+    const job = { phase: "waiting", message: "已打开专用浏览器窗口，请完成扫码/授权…", loginType: type, state, startedAt: Date.now() }
+    loginJob = job
+    log("[login] start type=" + type + " mode=browser")
+    const r = startBrowserLogin({ authUrl, dataDir: DATA_DIR, onLog: log })
+    if (r.error) {
+      job.phase = "fail"; job.message = r.error
+      log("[login] fail :: " + r.error)
+      return jsonRes(res, 200, { ok: false, error: { message: r.error } })
     }
+    loginCancel = r.cancel
+    r.promise.then(async (result) => {
+      try {
+        if (!result.ok) {
+          job.phase = result.error === "cancelled" ? "cancelled" : "fail"
+          job.message = result.error === "cancelled" ? "已取消登录" : (result.error === "timeout" ? "等待超时，请重新点登录" : result.error)
+          log("[login] " + result.error)
+          return
+        }
+        let acct = await parseCallback(result.url, "", { loginType: type, guid })
+        acct = await withProfile({ ...acct, guid, loginType: acct.loginType || (type === "WX" ? "2" : "1") }, type)
+        const acc = toAccount(acct)
+        accounts[acc.metadata.openid] = acc
+        saveAccounts()
+        job.phase = "ok"
+        job.message = "登录成功：" + acc.accountId
+        log("[login] ok label=" + acc.accountId)
+      } catch (e) {
+        job.phase = "fail"
+        job.message = String(e && e.message || e)
+        log("[login] fail :: " + job.message)
+      }
+    })
+    return jsonRes(res, 200, { ok: true, state, loginType: type, mode: "browser" })
+  }
+  if (req.method === "GET" && p === "/admin/login/status") {
+    const job = loginJob
+    return jsonRes(res, 200, { ok: true, phase: job ? job.phase : "idle", message: job ? job.message : "", loginType: job ? job.loginType : "", startedAt: job ? job.startedAt : 0 })
+  }
+  if (req.method === "POST" && p === "/admin/login/cancel") {
+    if (loginJob && loginJob.phase === "waiting") { try { loginCancel && loginCancel() } catch {} }
+    return jsonRes(res, 200, { ok: true })
   }
   if (req.method === "POST" && p === "/admin/accounts/remove") {
     let body = {}
