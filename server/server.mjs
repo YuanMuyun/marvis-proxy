@@ -1,6 +1,7 @@
 // Marvis Proxy — standalone OpenAI-compatible proxy for Tencent Marvis
 // Bundles marvis-plugin (MIT) under vendor/marvis-plugin. Data dir: %APPDATA%\MarvisProxy
 import http from "node:http"
+import net from "node:net"
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, appendFileSync, statSync } from "node:fs"
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import { join } from "node:path"
@@ -12,7 +13,7 @@ import { newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/de
 import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
-const VERSION = "1.4.2"
+const VERSION = "1.4.3"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -93,6 +94,15 @@ function loadConfig() {
   }
   if (typeof cfg.publicBaseUrl !== "string") { cfg.publicBaseUrl = ""; changed = true }
   if (typeof cfg.autoStart !== "boolean") { cfg.autoStart = false; changed = true }
+  // 上游代理池（多个 HTTP 代理轮换；兼容旧版单个 proxy 字段）
+  if (!Array.isArray(cfg.proxies)) {
+    cfg.proxies = (typeof cfg.proxy === "string" && cfg.proxy.trim()) ? [cfg.proxy.trim()] : []
+    changed = true
+  } else {
+    const cleaned = cfg.proxies.map((s) => String(s).trim()).filter(Boolean)
+    if (cleaned.length !== cfg.proxies.length) { cfg.proxies = cleaned; changed = true }
+  }
+  if (cfg.proxy !== undefined) { delete cfg.proxy; changed = true }
   if (changed) atomicWriteJson(CONFIG_FILE, cfg)
   if (cfg.apiKey) lastGoodApiKey = cfg.apiKey
   // 环境变量只覆盖本次运行的监听参数，不回写 config.json（测试实例不会污染用户配置）
@@ -101,6 +111,98 @@ function loadConfig() {
   if (process.env.MARVIS_PROXY_API_KEY) cfg.apiKey = process.env.MARVIS_PROXY_API_KEY
   return cfg
 }
+// ── 上游代理池：本地 CONNECT 切换器 ───────────────────────────
+// Node 的 --use-env-proxy 只在启动时读 env，没法按请求换代理。
+// 做法：GUI 启动服务时把 HTTPS_PROXY 指向本机一个固定端口（127.0.0.1:port），
+// 这里在该端口起一个会按池轮换出口的 CONNECT 隧道；检测到风控就 rotate() 换下一个。
+let proxySwitcher = null
+
+function parseProxyUrl(s) {
+  try {
+    const u = new URL(s)
+    if (u.protocol !== "http:") return null
+    const port = Number(u.port) || 80
+    const auth = (u.username || u.password)
+      ? "Basic " + Buffer.from(decodeURIComponent(u.username) + ":" + decodeURIComponent(u.password)).toString("base64")
+      : ""
+    return { host: u.hostname, port, auth, raw: s }
+  } catch { return null }
+}
+
+function splitHostPort(s) {
+  const i = s.lastIndexOf(":")
+  if (i < 0) return [s, 443]
+  return [s.slice(0, i), Number(s.slice(i + 1)) || 443]
+}
+
+function startProxySwitcher(port, pool) {
+  const targets = pool.map(parseProxyUrl).filter(Boolean)
+  if (!targets.length) { log("[proxy] 代理池里没有可用的 http:// 代理，忽略"); return null }
+  let idx = 0
+  const srv = net.createServer((client) => {
+    let buf = Buffer.alloc(0)
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      const end = buf.indexOf("\r\n\r\n")
+      if (end < 0) { if (buf.length > 32768) client.destroy(); return }
+      client.removeListener("data", onData)
+      const head = buf.slice(0, end).toString("latin1")
+      const rest = buf.slice(end + 4)
+      const m = /^CONNECT\s+(\S+)\s+HTTP\/1\.[01]/i.exec(head)
+      if (!m) { client.end("HTTP/1.1 405 Method Not Allowed\r\n\r\n"); return }
+      const t = targets[idx % targets.length]
+      const up = net.connect(t.port, t.host, () => {
+        up.write("CONNECT " + m[1] + " HTTP/1.1\r\nHost: " + m[1] + "\r\n" + (t.auth ? "Proxy-Authorization: " + t.auth + "\r\n" : "") + "\r\n")
+      })
+      let ubuf = Buffer.alloc(0)
+      const onUp = (chunk) => {
+        ubuf = Buffer.concat([ubuf, chunk])
+        const e2 = ubuf.indexOf("\r\n\r\n")
+        if (e2 < 0) { if (ubuf.length > 32768) { up.destroy(); client.destroy() }; return }
+        up.removeListener("data", onUp)
+        const status = ubuf.slice(0, e2).toString("latin1")
+        if (!/^HTTP\/1\.[01] 200/.test(status)) {
+          log("[proxy] upstream proxy refused CONNECT " + m[1] + " :: " + status.split("\r\n")[0])
+          client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); up.destroy(); return
+        }
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+        const tail = ubuf.slice(e2 + 4)
+        if (tail.length) client.write(tail)
+        if (rest.length) up.write(rest)
+        client.pipe(up); up.pipe(client)
+      }
+      up.on("data", onUp)
+      up.on("error", () => { try { client.destroy() } catch {} })
+      client.on("error", () => { try { up.destroy() } catch {} })
+    }
+    client.on("data", onData)
+    client.on("error", () => {})
+  })
+  srv.on("error", (e) => log("[proxy] switcher 监听 127.0.0.1:" + port + " 失败 :: " + String(e && e.message || e)))
+  srv.listen(port, "127.0.0.1", () => log("[proxy] switcher 127.0.0.1:" + port + " 代理池 " + targets.length + " 个，当前 #1 " + targets[0].host + ":" + targets[0].port))
+  return {
+    rotate() {
+      idx = (idx + 1) % targets.length
+      log("[proxy] 切换出口 -> #" + (idx + 1) + " " + targets[idx].host + ":" + targets[idx].port)
+      return targets[idx]
+    },
+    current() { return targets[idx % targets.length] },
+    count() { return targets.length },
+    stop() { try { srv.close() } catch {} },
+  }
+}
+
+function startProxyPool() {
+  if (!cfg.proxies || !cfg.proxies.length) return
+  let u = null
+  try { u = new URL(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "") } catch {}
+  if (!u || (u.hostname !== "127.0.0.1" && u.hostname !== "localhost") || !u.port) {
+    log("[proxy] 代理池已配置，但未通过 --use-env-proxy 指向本地切换器（env HTTPS_PROXY 不是 127.0.0.1:port）")
+    return
+  }
+  proxySwitcher = startProxySwitcher(Number(u.port), cfg.proxies)
+}
+
 function ensureAdminToken() {
   const envTok = process.env.MARVIS_ADMIN_TOKEN || ""
   if (envTok) return envTok
@@ -157,6 +259,7 @@ function saveAccounts() {
 
 const cfg = loadConfig()
 const ADMIN_TOKEN = ensureAdminToken()
+startProxyPool()
 let accounts = loadAccounts()
 
 function acctKeys() { return Object.keys(accounts) }
@@ -466,7 +569,12 @@ async function handleChat(req, res, bodyText) {
             body: bodyText,
           })
         })
-      } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); break }
+      } catch (e) {
+        lastStatus = 502; lastText = String(e && e.message || e)
+        if (proxySwitcher) proxySwitcher.rotate()
+        log("[chat] network error :: " + lastText.slice(0, 200))
+        break
+      }
 
       if (upstream.status === 401) {
         lastStatus = 401; lastText = "sign_in_expired"
@@ -494,7 +602,11 @@ async function handleChat(req, res, bodyText) {
       log("[chat] upstream status=" + upstream.status + " openid=" + key.slice(0, 6) + "... attempt=" + (attempt + 1))
 
       // 4100404 / risk_blocked：上游风控。退避重试；全部失败后该账号进入冷却。
-      if (upstream.status === 429 || /risk_blocked|4100404/.test(txt)) { riskHit = true; continue }
+      if (upstream.status === 429 || /risk_blocked|4100404/.test(txt)) {
+        riskHit = true
+        if (proxySwitcher) proxySwitcher.rotate()
+        continue
+      }
       // 额度用尽 / 登录态过期：这个账号不可用，换下一个账号。
       if (/quota_exhausted|sign_in_expired|4100403|3000001/.test(txt)) {
         markUnavailable(key, 120000, "额度用尽或登录态失效")
@@ -502,7 +614,10 @@ async function handleChat(req, res, bodyText) {
         break
       }
       // 上游 5xx：也值得退避重试一两次。
-      if (upstream.status >= 500) continue
+      if (upstream.status >= 500) {
+        if (proxySwitcher) proxySwitcher.rotate()
+        continue
+      }
       // 其余 4xx 原样透出。
       res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8" })
       res.end(txt)
