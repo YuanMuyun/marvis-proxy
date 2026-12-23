@@ -1,7 +1,7 @@
 // Marvis Proxy — standalone OpenAI-compatible proxy for Tencent Marvis
 // Bundles marvis-plugin (MIT) under vendor/marvis-plugin. Data dir: %APPDATA%\MarvisProxy
 import http from "node:http"
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendFileSync, statSync } from "node:fs"
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, appendFileSync, statSync } from "node:fs"
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import { join } from "node:path"
 import { homedir } from "node:os"
@@ -12,7 +12,7 @@ import { newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/de
 import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
-const VERSION = "1.2.1"
+const VERSION = "1.4.1"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -21,15 +21,18 @@ const CONFIG_FILE = join(DATA_DIR, "config.json")
 const AUTH_FILE = join(DATA_DIR, "accounts.json")
 const LOG_FILE = join(DATA_DIR, "server.log")
 const ADMIN_FILE = join(DATA_DIR, "admin.token")
-const REFRESH_LEAD_MS = 5 * 60_000
+const REFRESH_LEAD_MS = 30 * 60_000
+const REFRESH_SCAN_MS = 60_000
 
 if (!process.env.MAGPIE_CONFIG) process.env.MAGPIE_CONFIG = DATA_DIR
 mkdirSync(DATA_DIR, { recursive: true })
 
-const MODELS = [
-  { id: "marvis/Deepseek-V4.1flash-261017", object: "model", owned_by: "tencent-marvis" },
-  { id: "marvis/DeepSeek-V4.1flash-1017", object: "model", owned_by: "tencent-marvis" },
-]
+// 默认模型槽位；config.json 里的 models 数组可覆盖（设置页可改）
+const DEFAULT_MODELS = ["marvis/Deepseek-V4.1flash-261017", "marvis/DeepSeek-V4.1flash-1017"]
+function modelsOf(cfg) {
+  const list = cfg && Array.isArray(cfg.models) && cfg.models.length ? cfg.models : DEFAULT_MODELS
+  return list.map((id) => ({ id: String(id), object: "model", owned_by: "tencent-marvis" }))
+}
 
 function log(...a) {
   const line = "[" + new Date().toISOString() + "] " + a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")
@@ -40,12 +43,35 @@ function log(...a) {
   try { console.log(line) } catch {}
 }
 
+let lastGoodApiKey = ""
+
+// 原子写：先写临时文件再改名，避免任何进程读到半截 JSON
+function atomicWriteJson(file, obj) {
+  const tmp = file + ".tmp-" + process.pid
+  try {
+    writeFileSync(tmp, JSON.stringify(obj, null, 2))
+    renameSync(tmp, file)
+  } catch {
+    try { unlinkSync(tmp) } catch {}
+  }
+}
 function loadConfig() {
   let cfg = null
   let existed = false
+  let broken = false
   if (existsSync(CONFIG_FILE)) {
     existed = true
-    try { cfg = JSON.parse(readFileSync(CONFIG_FILE, "utf8")) } catch { cfg = null }
+    // GUI(.NET) 写的 UTF-8 文件可能带 BOM，JSON.parse 会直接抛错——先去掉
+    try { cfg = JSON.parse(readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, "")) } catch { cfg = null; broken = true }
+  }
+  if (broken) {
+    // 配置文件正在被写入或已损坏：绝不覆盖用户的配置，本次用内存值继续运行
+    log("[config] 配置读取失败（可能正在写入），本次不覆盖配置文件")
+    return {
+      apiKey: lastGoodApiKey || process.env.MARVIS_PROXY_API_KEY || "",
+      port: Number(process.env.MARVIS_PROXY_PORT) || 3426,
+      host: process.env.MARVIS_PROXY_HOST || "0.0.0.0"
+    }
   }
   let changed = false
   if (!cfg || typeof cfg !== "object") { cfg = {}; changed = true }
@@ -59,13 +85,22 @@ function loadConfig() {
     cfg.host = existed ? "0.0.0.0" : "127.0.0.1"
     changed = true
   }
-  if (changed) { try { writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2)) } catch {} }
+  if (!Array.isArray(cfg.models) || !cfg.models.map(String).filter(Boolean).length) {
+    cfg.models = DEFAULT_MODELS.slice()
+    changed = true
+  } else {
+    cfg.models = cfg.models.map((m) => String(m).trim()).filter(Boolean)
+  }
+  if (typeof cfg.publicBaseUrl !== "string") { cfg.publicBaseUrl = ""; changed = true }
+  if (typeof cfg.autoStart !== "boolean") { cfg.autoStart = false; changed = true }
+  if (changed) atomicWriteJson(CONFIG_FILE, cfg)
+  if (cfg.apiKey) lastGoodApiKey = cfg.apiKey
   // 环境变量只覆盖本次运行的监听参数，不回写 config.json（测试实例不会污染用户配置）
   if (process.env.MARVIS_PROXY_PORT) cfg.port = Number(process.env.MARVIS_PROXY_PORT)
   if (process.env.MARVIS_PROXY_HOST) cfg.host = process.env.MARVIS_PROXY_HOST
+  if (process.env.MARVIS_PROXY_API_KEY) cfg.apiKey = process.env.MARVIS_PROXY_API_KEY
   return cfg
 }
-
 function ensureAdminToken() {
   const envTok = process.env.MARVIS_ADMIN_TOKEN || ""
   if (envTok) return envTok
@@ -133,6 +168,8 @@ async function bundleFor(key) {
 
 const refreshFn = refreshHook()
 const refreshing = new Map()
+const refreshBackoff = new Map()
+const REFRESH_RETRY_MS = 10 * 60_000
 
 async function ensureFresh(key, force = false) {
   const a = accounts[key]
@@ -140,6 +177,7 @@ async function ensureFresh(key, force = false) {
   const expires = Number(a.expires || 0)
   if (!force && expires && expires - Date.now() > REFRESH_LEAD_MS) return false
   if (!a.refresh) return false
+  if (!force && Date.now() < (refreshBackoff.get(key) || 0)) return false
   if (refreshing.has(key)) return await refreshing.get(key)
   const p = (async () => {
     try {
@@ -147,18 +185,33 @@ async function ensureFresh(key, force = false) {
       if (next && next.access) {
         accounts[key] = { ...a, ...next, metadata: { ...(a.metadata || {}), ...(next.metadata || {}) } }
         saveAccounts()
+        refreshBackoff.delete(key)
         log("[refresh] ok openid=" + key.slice(0, 6) + "... expires=" + accounts[key].expires)
         return true
       }
+      refreshBackoff.set(key, Date.now() + REFRESH_RETRY_MS)
       log("[refresh] empty")
       return false
     } catch (e) {
+      refreshBackoff.set(key, Date.now() + REFRESH_RETRY_MS)
       log("[refresh] fail :: " + String(e && e.message || e))
       return false
     }
   })()
   refreshing.set(key, p)
   try { return await p } finally { refreshing.delete(key) }
+}
+
+// 后台定时续期：令牌快到期（或已过期）时主动刷新，不依赖下一次对话请求。
+// 微信 access_token 上游只给 2 小时，但 refresh 可续期；提前 30 分钟续，失败 10 分钟后再试。
+function startRefreshLoop() {
+  const tick = async () => {
+    for (const k of acctKeys()) {
+      try { await ensureFresh(k, false) } catch {}
+    }
+  }
+  tick().catch(() => {})
+  setInterval(() => { tick().catch(() => {}) }, REFRESH_SCAN_MS).unref()
 }
 
 let rr = 0
@@ -188,6 +241,7 @@ function scheduleUpstream(task) {
 // 账号冷却：连续撞风控时冷却时间翻倍，成功一次即清零。
 const cooldownUntil = new Map()
 const riskStrikes = new Map()
+const accountError = new Map()
 function cooldownLeft(key) { return Math.max(0, (cooldownUntil.get(key) || 0) - Date.now()) }
 function markRiskBlocked(key) {
   const n = (riskStrikes.get(key) || 0) + 1
@@ -196,7 +250,13 @@ function markRiskBlocked(key) {
   cooldownUntil.set(key, Date.now() + ms)
   return ms
 }
-function clearRisk(key) { riskStrikes.delete(key); cooldownUntil.delete(key) }
+function clearRisk(key) { riskStrikes.delete(key); cooldownUntil.delete(key); accountError.delete(key) }
+// 账号级不可用（登录态失效 / 额度用尽）：写冷却并记录原因，自动切到下一个账号。
+function markUnavailable(key, ms, reason) {
+  cooldownUntil.set(key, Date.now() + ms)
+  accountError.set(key, reason || "unavailable")
+  return ms
+}
 
 function pickOrder() {
   const keys = acctKeys()
@@ -247,6 +307,8 @@ function accountList() {
       loginType: a.metadata.loginType || "1",
       expires: a.expires || 0,
       cooldownMs: cooldownLeft(k),
+      status: cooldownLeft(k) > 0 ? "cooling" : "ready",
+      lastError: accountError.get(k) || "",
     }
   })
 }
@@ -371,12 +433,22 @@ async function handleChat(req, res, bodyText) {
   // 节流、冷却：同一时刻只放行一个上游请求（scheduleUpstream），连续撞风控的账号进入冷却。
   const RETRY_DELAYS = [1200, 3500]
 
-  const order = pickOrder()
-  const ready = order.filter((k) => cooldownLeft(k) === 0)
+  let order = pickOrder()
+  let ready = order.filter((k) => cooldownLeft(k) === 0)
+  if (order.length && !ready.length) {
+    const waitMs = Math.min(...order.map((k) => cooldownLeft(k)))
+    // 单账号场景不要立刻失败：等最短冷却（最多 20 秒）后自动重试一次。
+    if (waitMs <= 20000) {
+      log("[chat] all accounts cooling, wait " + Math.round(waitMs) + "ms")
+      await sleep(waitMs + 60)
+      order = pickOrder()
+      ready = order.filter((k) => cooldownLeft(k) === 0)
+    }
+  }
   if (order.length && !ready.length) {
     const waitMs = Math.min(...order.map((k) => cooldownLeft(k)))
     res.setHeader("retry-after", String(Math.max(1, Math.ceil(waitMs / 1000))))
-    return jsonRes(res, 429, { error: { message: "所有账号处于风控冷却中", type: "rate_limit_error" } })
+    return jsonRes(res, 429, { error: { message: "所有账号处于风控冷却中（约 " + Math.ceil(waitMs / 1000) + " 秒后自动恢复）", type: "rate_limit_error" } })
   }
 
   for (const key of ready) {
@@ -399,7 +471,11 @@ async function handleChat(req, res, bodyText) {
       if (upstream.status === 401) {
         lastStatus = 401; lastText = "sign_in_expired"
         const ok = await ensureFresh(key, true)
-        if (!ok) break
+        if (!ok) {
+          markUnavailable(key, 60000, "登录态失效，请在窗口里重新登录")
+          log("[switch] account " + key.slice(0, 6) + "... 登录态失效，暂停 60 秒并切换到下一个账号")
+          break
+        }
         continue
       }
 
@@ -420,7 +496,11 @@ async function handleChat(req, res, bodyText) {
       // 4100404 / risk_blocked：上游风控。退避重试；全部失败后该账号进入冷却。
       if (upstream.status === 429 || /risk_blocked|4100404/.test(txt)) { riskHit = true; continue }
       // 额度用尽 / 登录态过期：这个账号不可用，换下一个账号。
-      if (/quota_exhausted|sign_in_expired|4100403|3000001/.test(txt)) break
+      if (/quota_exhausted|sign_in_expired|4100403|3000001/.test(txt)) {
+        markUnavailable(key, 120000, "额度用尽或登录态失效")
+        log("[switch] account " + key.slice(0, 6) + "... 不可用，暂停 120 秒并切换到下一个账号")
+        break
+      }
       // 上游 5xx：也值得退避重试一两次。
       if (upstream.status >= 500) continue
       // 其余 4xx 原样透出。
@@ -458,7 +538,7 @@ const server = http.createServer(async (req, res) => {
     if (!tokenEquals(token, cfg.apiKey)) return jsonRes(res, 401, { error: { message: "invalid api key", type: "auth_error" } })
 
     if (req.method === "GET" && url.pathname === "/v1/models") {
-      return jsonRes(res, 200, { object: "list", data: MODELS })
+      return jsonRes(res, 200, { object: "list", data: modelsOf(cfg) })
     }
     if (req.method !== "POST" || url.pathname !== "/v1/chat/completions") {
       return jsonRes(res, 404, { error: { message: "not found", type: "not_found" } })
@@ -487,4 +567,5 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 
 server.listen(cfg.port, cfg.host, () => {
   log("marvis-proxy " + VERSION + " listening on " + cfg.host + ":" + cfg.port + " accounts=" + acctKeys().length + " data=" + DATA_DIR)
+  startRefreshLoop()
 })

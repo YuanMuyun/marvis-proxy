@@ -14,8 +14,8 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyFileVersion("1.4.1.0")]
 [assembly: AssemblyTitle("Marvis Proxy")]
 [assembly: AssemblyProduct("Marvis Proxy")]
 
@@ -23,7 +23,7 @@ namespace MarvisProxy
 {
     public class MainForm : Form
     {
-    const string AppVersion = "1.2.1";
+    const string AppVersion = "1.4.1";
         static readonly string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string NodeExe = Path.Combine(ExeDir, @"runtime\node.exe");
         static readonly string ServerJs = Path.Combine(ExeDir, @"server\server.mjs");
@@ -39,13 +39,24 @@ namespace MarvisProxy
         int port = 3426;
         System.Windows.Forms.Timer timer;
         int tickCount = 0;
-        bool suppressLanEvent = false;
 
         Label lblStatus;
-        TextBox txtBase, txtKey, txtModels, txtLog, txtAccounts;
-        CheckBox chkLan;
-        Button btnStart, btnStop, btnCopyBase, btnCopyKey, btnOpenLog, btnRefresh, btnQq, btnWx, btnCancelLogin, btnOpenData;
+        TextBox txtBase, txtKey, txtModels, txtLog, txtPort;
+        CheckBox chkAutoStart;
+        NotifyIcon tray;
+        bool exiting = false;
+        bool suppressAutoStart = false;
+        string publicBaseUrl = "";
+        List<string> models = new List<string>();
+        ListBox lstAccounts;
+        Button btnLan, btnClearLog, btnSaveModels, btnApplyPort, btnAutoBase, btnRegenKey;
+        Label lblLanInfo;
+        ToolTip lanTip;
+        Button btnStart, btnStop, btnCopyBase, btnCopyKey, btnCopyAll, btnOpenLog, btnRefresh, btnQq, btnWx, btnCancelLogin, btnOpenData, btnRemoveAccount;
         Label lblLogin;
+        Label lblAccountInfo;
+        readonly List<string> accountKeys = new List<string>();
+        string lastAccountsText = "";
         readonly object logLock = new object();
         string lastLogText = "";
         bool loginPolling = false;
@@ -55,12 +66,16 @@ namespace MarvisProxy
         {
             Text = "Marvis Proxy " + AppVersion + " — 腾讯 Marvis 本地 OpenAI 兼容反代";
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-            ClientSize = new Size(640, 660);
+            ClientSize = new Size(640, 760);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             Font = new Font("Microsoft YaHei UI", 9F);
             adminToken = EnsureAdminToken();
+
+            string[] cmdArgs = Environment.GetCommandLineArgs();
+            bool startHidden = false;
+            for (int i = 1; i < cmdArgs.Length; i++) if (cmdArgs[i] == "--tray") startHidden = true;
 
             Label lblTitle = new Label();
             lblTitle.Text = "Marvis Proxy " + AppVersion + " — 腾讯 Marvis 本地 OpenAI 兼容反代";
@@ -76,61 +91,117 @@ namespace MarvisProxy
             lblStatus.Text = "状态：未启动";
             Controls.Add(lblStatus);
 
-            Label l1 = new Label(); l1.Text = "Base URL（其他软件填这个）"; l1.Location = new Point(16, 68); l1.Size = new Size(240, 20); Controls.Add(l1);
-            txtBase = new TextBox(); txtBase.Location = new Point(16, 90); txtBase.Size = new Size(500, 24); txtBase.ReadOnly = true; Controls.Add(txtBase);
-            btnCopyBase = new Button(); btnCopyBase.Text = "复制"; btnCopyBase.Location = new Point(524, 88); btnCopyBase.Size = new Size(100, 26); btnCopyBase.Click += (s, e) => { try { Clipboard.SetText(txtBase.Text); lblStatus.Text = "状态：已复制 Base URL"; } catch { } }; Controls.Add(btnCopyBase);
+            Label l1 = new Label(); l1.Text = "Base URL（OpenAI 兼容；可改成隧道 / 域名地址，客户端填这个）"; l1.Location = new Point(16, 68); l1.Size = new Size(600, 20); Controls.Add(l1);
+            txtBase = new TextBox(); txtBase.Location = new Point(16, 90); txtBase.Size = new Size(420, 25); Controls.Add(txtBase);
+            txtBase.Leave += (s, e) => ApplyBaseUrl();
+            btnCopyBase = new Button(); btnCopyBase.Text = "复制"; btnCopyBase.Location = new Point(440, 90); btnCopyBase.Size = new Size(80, 25); btnCopyBase.Click += (s, e) => { try { Clipboard.SetText(txtBase.Text); lblStatus.Text = "状态：已复制 Base URL"; } catch { } }; Controls.Add(btnCopyBase);
+            btnAutoBase = new Button(); btnAutoBase.Text = "自动获取"; btnAutoBase.Location = new Point(524, 90); btnAutoBase.Size = new Size(100, 25); btnAutoBase.Click += (s, e) => ResetBaseUrl(); Controls.Add(btnAutoBase);
 
-            Label l2 = new Label(); l2.Text = "API Key（本机访问密钥，不是腾讯账号密码）"; l2.Location = new Point(16, 120); l2.Size = new Size(400, 20); Controls.Add(l2);
-            txtKey = new TextBox(); txtKey.Location = new Point(16, 142); txtKey.Size = new Size(500, 24); txtKey.ReadOnly = true; Controls.Add(txtKey);
-            btnCopyKey = new Button(); btnCopyKey.Text = "复制"; btnCopyKey.Location = new Point(524, 140); btnCopyKey.Size = new Size(100, 26); btnCopyKey.Click += (s, e) => { try { Clipboard.SetText(txtKey.Text); lblStatus.Text = "状态：已复制 API Key"; } catch { } }; Controls.Add(btnCopyKey);
+            Label l2 = new Label(); l2.Text = "API Key（本机访问密钥，客户端填这个；不是腾讯账号密码）"; l2.Location = new Point(16, 120); l2.Size = new Size(600, 20); Controls.Add(l2);
+            txtKey = new TextBox(); txtKey.Location = new Point(16, 142); txtKey.Size = new Size(420, 25); txtKey.ReadOnly = true; Controls.Add(txtKey);
+            btnCopyKey = new Button(); btnCopyKey.Text = "复制"; btnCopyKey.Location = new Point(440, 142); btnCopyKey.Size = new Size(80, 25); btnCopyKey.Click += (s, e) => { try { Clipboard.SetText(txtKey.Text); lblStatus.Text = "状态：已复制 API Key"; } catch { } }; Controls.Add(btnCopyKey);
+            btnRegenKey = new Button(); btnRegenKey.Text = "重新生成"; btnRegenKey.Location = new Point(524, 142); btnRegenKey.Size = new Size(100, 25); btnRegenKey.Click += (s, e) => RegenKey(); Controls.Add(btnRegenKey);
 
-            chkLan = new CheckBox();
-            chkLan.Text = "允许局域网访问（手机等其他设备可连；默认仅本机 127.0.0.1）";
-            chkLan.Location = new Point(16, 172);
-            chkLan.Size = new Size(608, 22);
-            chkLan.CheckedChanged += (s, e) =>
+            btnLan = new Button();
+            btnLan.Location = new Point(16, 176);
+            btnLan.Size = new Size(300, 26);
+            btnLan.Font = new Font("Microsoft YaHei", 8.5F);
+            btnLan.TextAlign = ContentAlignment.MiddleLeft;
+            btnLan.Click += (s, e) =>
             {
-                if (suppressLanEvent) return;
-                string nh = chkLan.Checked ? "0.0.0.0" : "127.0.0.1";
-                SaveHostSetting(nh);
+                SaveHostSetting(LanEnabled ? "127.0.0.1" : "0.0.0.0");
                 StopServer();
                 Thread.Sleep(300);
                 StartServer();
                 UpdateStatus();
             };
-            Controls.Add(chkLan);
+            Controls.Add(btnLan);
 
-            Label l3 = new Label(); l3.Text = "模型 ID（可带或不带 marvis/ 前缀）"; l3.Location = new Point(16, 198); l3.Size = new Size(320, 20); Controls.Add(l3);
-            txtModels = new TextBox(); txtModels.Location = new Point(16, 220); txtModels.Size = new Size(608, 42); txtModels.Multiline = true; txtModels.ReadOnly = true; txtModels.ScrollBars = ScrollBars.None;
+            lblLanInfo = new Label();
+            lblLanInfo.Location = new Point(16, 206);
+            lblLanInfo.Size = new Size(500, 20);
+            lblLanInfo.ForeColor = Color.DimGray;
+            lblLanInfo.Text = "";
+            Controls.Add(lblLanInfo);
+
+            Label lport = new Label(); lport.Text = "端口"; lport.Location = new Point(440, 180); lport.Size = new Size(40, 20); Controls.Add(lport);
+            txtPort = new TextBox(); txtPort.Location = new Point(484, 178); txtPort.Size = new Size(56, 22); Controls.Add(txtPort);
+            btnApplyPort = new Button(); btnApplyPort.Text = "应用"; btnApplyPort.Location = new Point(546, 178); btnApplyPort.Size = new Size(54, 22); btnApplyPort.Click += (s, e) => ApplyPort(); Controls.Add(btnApplyPort);
+            chkAutoStart = new CheckBox(); chkAutoStart.Text = "开机自启"; chkAutoStart.Location = new Point(326, 180); chkAutoStart.Size = new Size(104, 20); chkAutoStart.CheckedChanged += (s, e) => { if (!suppressAutoStart) SetAutoStart(chkAutoStart.Checked); }; Controls.Add(chkAutoStart);
+
+            btnCopyAll = new Button();
+            btnCopyAll.Text = "复制接入信息";
+            btnCopyAll.Location = new Point(524, 204);
+            btnCopyAll.Size = new Size(100, 24);
+            btnCopyAll.Click += (s, e) =>
+            {
+                try
+                {
+                    Clipboard.SetText(txtBase.Text + "\r\nAPI Key: " + txtKey.Text + "\r\n模型：" + txtModels.Text.Replace("\r\n", " / "));
+                    lblStatus.Text = "状态：已复制 Base URL / API Key / 模型 ID";
+                }
+                catch { }
+            };
+            Controls.Add(btnCopyAll);
+
+            Label l3 = new Label(); l3.Text = "模型 ID（每行一个，可带或不带 marvis/ 前缀，可编辑）"; l3.Location = new Point(16, 232); l3.Size = new Size(600, 20); Controls.Add(l3);
+            txtModels = new TextBox(); txtModels.Location = new Point(16, 254); txtModels.Size = new Size(480, 42); txtModels.Multiline = true; txtModels.ScrollBars = ScrollBars.Vertical;
             txtModels.Text = "marvis/Deepseek-V4.1flash-261017\r\nmarvis/DeepSeek-V4.1flash-1017";
             Controls.Add(txtModels);
+            btnSaveModels = new Button(); btnSaveModels.Text = "保存模型"; btnSaveModels.Location = new Point(504, 254); btnSaveModels.Size = new Size(120, 26); btnSaveModels.Click += (s, e) => SaveModels(); Controls.Add(btnSaveModels);
 
-            btnStart = new Button(); btnStart.Text = "启动服务"; btnStart.Location = new Point(16, 274); btnStart.Size = new Size(100, 30); btnStart.Click += (s, e) => { StartServer(); UpdateStatus(); }; Controls.Add(btnStart);
-            btnStop = new Button(); btnStop.Text = "停止服务"; btnStop.Location = new Point(124, 274); btnStop.Size = new Size(100, 30); btnStop.Click += (s, e) => { StopServer(); UpdateStatus(); }; Controls.Add(btnStop);
-            btnRefresh = new Button(); btnRefresh.Text = "刷新状态"; btnRefresh.Location = new Point(232, 274); btnRefresh.Size = new Size(100, 30); btnRefresh.Click += (s, e) => { LoadConfig(); UpdateStatus(); }; Controls.Add(btnRefresh);
-            btnOpenLog = new Button(); btnOpenLog.Text = "打开日志"; btnOpenLog.Location = new Point(340, 274); btnOpenLog.Size = new Size(100, 30); btnOpenLog.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("notepad.exe", "\"" + LogFile + "\""); } catch { } }; Controls.Add(btnOpenLog);
-            btnOpenData = new Button(); btnOpenData.Text = "数据目录"; btnOpenData.Location = new Point(448, 274); btnOpenData.Size = new Size(100, 30); btnOpenData.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("explorer.exe", DataDir); } catch { } }; Controls.Add(btnOpenData);
+            btnStart = new Button(); btnStart.Text = "启动服务"; btnStart.Location = new Point(16, 308); btnStart.Size = new Size(100, 30); btnStart.Click += (s, e) => { StartServer(); UpdateStatus(); }; Controls.Add(btnStart);
+            btnStop = new Button(); btnStop.Text = "停止服务"; btnStop.Location = new Point(124, 308); btnStop.Size = new Size(100, 30); btnStop.Click += (s, e) => { StopServer(); UpdateStatus(); }; Controls.Add(btnStop);
+            btnRefresh = new Button(); btnRefresh.Text = "刷新状态"; btnRefresh.Location = new Point(232, 308); btnRefresh.Size = new Size(100, 30); btnRefresh.Click += (s, e) => { LoadConfig(); UpdateStatus(); }; Controls.Add(btnRefresh);
+            btnOpenLog = new Button(); btnOpenLog.Text = "打开日志"; btnOpenLog.Location = new Point(340, 308); btnOpenLog.Size = new Size(100, 30); btnOpenLog.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("notepad.exe", "\"" + LogFile + "\""); } catch { } }; Controls.Add(btnOpenLog);
+            btnOpenData = new Button(); btnOpenData.Text = "数据目录"; btnOpenData.Location = new Point(448, 308); btnOpenData.Size = new Size(100, 30); btnOpenData.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("explorer.exe", DataDir); } catch { } }; Controls.Add(btnOpenData);
 
-            Label l5 = new Label(); l5.Text = "账号登录（QQ / 微信，点按钮会弹出专用浏览器窗口，扫码授权完成后自动登录并关闭窗口）"; l5.Location = new Point(16, 316); l5.Size = new Size(608, 20); Controls.Add(l5);
-            btnQq = new Button(); btnQq.Text = "QQ 登录"; btnQq.Location = new Point(16, 340); btnQq.Size = new Size(100, 30); btnQq.Click += (s, e) => BeginLogin("QC"); Controls.Add(btnQq);
-            btnWx = new Button(); btnWx.Text = "微信登录"; btnWx.Location = new Point(124, 340); btnWx.Size = new Size(100, 30); btnWx.Click += (s, e) => BeginLogin("WX"); Controls.Add(btnWx);
-            btnCancelLogin = new Button(); btnCancelLogin.Text = "取消登录"; btnCancelLogin.Location = new Point(232, 340); btnCancelLogin.Size = new Size(100, 30); btnCancelLogin.Click += (s, e) => CancelLogin(); Controls.Add(btnCancelLogin);
-            lblLogin = new Label(); lblLogin.Location = new Point(340, 344); lblLogin.Size = new Size(284, 30); lblLogin.ForeColor = Color.DimGray; lblLogin.Text = ""; Controls.Add(lblLogin);
+            Label l5 = new Label(); l5.Text = "账号登录（QQ / 微信，点按钮会弹出专用浏览器窗口，扫码授权完成后自动登录并关闭窗口）"; l5.Location = new Point(16, 350); l5.Size = new Size(608, 20); Controls.Add(l5);
+            btnQq = new Button(); btnQq.Text = "QQ 登录"; btnQq.Location = new Point(16, 374); btnQq.Size = new Size(100, 30); btnQq.Click += (s, e) => BeginLogin("QC"); Controls.Add(btnQq);
+            btnWx = new Button(); btnWx.Text = "微信登录"; btnWx.Location = new Point(124, 374); btnWx.Size = new Size(100, 30); btnWx.Click += (s, e) => BeginLogin("WX"); Controls.Add(btnWx);
+            btnCancelLogin = new Button(); btnCancelLogin.Text = "取消登录"; btnCancelLogin.Location = new Point(232, 374); btnCancelLogin.Size = new Size(100, 30); btnCancelLogin.Click += (s, e) => CancelLogin(); Controls.Add(btnCancelLogin);
+            lblLogin = new Label(); lblLogin.Location = new Point(340, 378); lblLogin.Size = new Size(284, 30); lblLogin.ForeColor = Color.DimGray; lblLogin.Text = ""; Controls.Add(lblLogin);
 
-            Label l6 = new Label(); l6.Text = "已登录账号"; l6.Location = new Point(16, 382); l6.Size = new Size(200, 20); Controls.Add(l6);
-            txtAccounts = new TextBox(); txtAccounts.Location = new Point(16, 404); txtAccounts.Size = new Size(608, 60); txtAccounts.Multiline = true; txtAccounts.ReadOnly = true; txtAccounts.ScrollBars = ScrollBars.Vertical; Controls.Add(txtAccounts);
+            Label l6 = new Label(); l6.Text = "已登录账号（多个账号自动轮换；某个账号异常会自动切换到下一个）"; l6.Location = new Point(16, 416); l6.Size = new Size(608, 20); Controls.Add(l6);
+            lstAccounts = new ListBox(); lstAccounts.Location = new Point(16, 438); lstAccounts.Size = new Size(500, 120); lstAccounts.SelectionMode = SelectionMode.One; lstAccounts.HorizontalScrollbar = true; Controls.Add(lstAccounts);
+            btnRemoveAccount = new Button(); btnRemoveAccount.Text = "移除选中账号"; btnRemoveAccount.Location = new Point(524, 438); btnRemoveAccount.Size = new Size(100, 30); btnRemoveAccount.Click += (s, e) => RemoveSelectedAccount(); Controls.Add(btnRemoveAccount);
+            lblAccountInfo = new Label(); lblAccountInfo.Location = new Point(524, 474); lblAccountInfo.Size = new Size(100, 84); lblAccountInfo.ForeColor = Color.DimGray; lblAccountInfo.Text = "账号 0 个"; Controls.Add(lblAccountInfo);
 
-            Label l4 = new Label(); l4.Text = "日志"; l4.Location = new Point(16, 472); l4.Size = new Size(100, 20); Controls.Add(l4);
-            txtLog = new TextBox(); txtLog.Location = new Point(16, 494); txtLog.Size = new Size(608, 150); txtLog.Multiline = true; txtLog.ReadOnly = true; txtLog.ScrollBars = ScrollBars.Vertical; txtLog.Font = new Font("Consolas", 8.5F); Controls.Add(txtLog);
+            Label l4 = new Label(); l4.Text = "日志"; l4.Location = new Point(16, 566); l4.Size = new Size(100, 20); Controls.Add(l4);
+            btnClearLog = new Button(); btnClearLog.Text = "清除日志"; btnClearLog.Location = new Point(524, 562); btnClearLog.Size = new Size(100, 24); btnClearLog.Click += (s, e) => ClearLog(); Controls.Add(btnClearLog);
+            txtLog = new TextBox(); txtLog.Location = new Point(16, 588); txtLog.Size = new Size(608, 150); txtLog.Multiline = true; txtLog.ReadOnly = true; txtLog.ScrollBars = ScrollBars.Vertical; txtLog.Font = new Font("Consolas", 8.5F); Controls.Add(txtLog);
 
             LoadConfig();
+
+            tray = new NotifyIcon();
+            try { tray.Icon = Icon != null ? Icon : SystemIcons.Application; } catch { tray.Icon = SystemIcons.Application; }
+            tray.Text = "Marvis Proxy " + AppVersion;
+            ContextMenuStrip trayMenu = new ContextMenuStrip();
+            trayMenu.Items.Add("显示窗口", null, (s, e) => { ShowInTaskbar = true; Show(); WindowState = FormWindowState.Normal; Activate(); });
+            trayMenu.Items.Add("退出", null, (s, e) => { exiting = true; Close(); });
+            tray.ContextMenuStrip = trayMenu;
+            tray.DoubleClick += (s, e) => { ShowInTaskbar = true; Show(); WindowState = FormWindowState.Normal; Activate(); };
+            tray.Visible = true;
+            Shown += (s, e) => { if (startHidden) { ShowInTaskbar = false; Hide(); } };
 
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 1500;
             timer.Tick += (s, e) => { UpdateStatus(); RefreshLog(); PollLoginStatus(); };
             timer.Start();
 
-            FormClosing += (s, e) => { StopServer(); };
+            FormClosing += (s, e) =>
+            {
+                if (!exiting && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    ShowInTaskbar = false;
+                    Hide();
+                    try { tray.ShowBalloonTip(1500, "Marvis Proxy", "已最小化到托盘，服务继续运行；双击托盘图标恢复窗口。", ToolTipIcon.Info); } catch { }
+                    return;
+                }
+                StopServer();
+                if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
+            };
             Shown += (s, e) => { StartServer(); UpdateStatus(); };
         }
 
@@ -151,40 +222,98 @@ namespace MarvisProxy
             StringBuilder hex = new StringBuilder();
             foreach (byte b in rnd) hex.Append(b.ToString("x2"));
             string tok = hex.ToString();
-            try { Directory.CreateDirectory(DataDir); File.WriteAllText(AdminTokenFile, tok, Encoding.UTF8); } catch { }
+            try { Directory.CreateDirectory(DataDir); File.WriteAllText(AdminTokenFile, tok, new UTF8Encoding(false)); } catch { }
             return tok;
         }
 
         void LoadConfig()
         {
             apiKey = ""; host = "127.0.0.1"; port = 3426;
+            publicBaseUrl = "";
+            models = new List<string>();
             try
             {
                 if (File.Exists(ConfigFile))
                 {
                     string raw = File.ReadAllText(ConfigFile, Encoding.UTF8);
                     Dictionary<string, object> d = json.Deserialize<Dictionary<string, object>>(raw);
-                    if (d != null && d.ContainsKey("apiKey") && d["apiKey"] != null) apiKey = Convert.ToString(d["apiKey"]);
-                    if (d != null && d.ContainsKey("port") && d["port"] != null)
+                    if (d != null)
                     {
-                        int p;
-                        if (int.TryParse(Convert.ToString(d["port"]), out p) && p > 0 && p < 65536) port = p;
+                        if (d.ContainsKey("apiKey") && d["apiKey"] != null) apiKey = Convert.ToString(d["apiKey"]);
+                        if (d.ContainsKey("port") && d["port"] != null)
+                        {
+                            int p;
+                            if (int.TryParse(Convert.ToString(d["port"]), out p) && p > 0 && p < 65536) port = p;
+                        }
+                        if (d.ContainsKey("host") && d["host"] != null) host = Convert.ToString(d["host"]);
+                        if (d.ContainsKey("publicBaseUrl") && d["publicBaseUrl"] != null) publicBaseUrl = Convert.ToString(d["publicBaseUrl"]);
+                        if (d.ContainsKey("models") && d["models"] != null)
+                        {
+                            System.Collections.IEnumerable arr = d["models"] as System.Collections.IEnumerable;
+                            if (arr != null)
+                            {
+                                foreach (object o in arr)
+                                {
+                                    string m = Convert.ToString(o);
+                                    if (!string.IsNullOrEmpty(m)) models.Add(m.Trim());
+                                }
+                            }
+                        }
                     }
-                    if (d != null && d.ContainsKey("host") && d["host"] != null) host = Convert.ToString(d["host"]);
                 }
             }
             catch { }
-            suppressLanEvent = true;
-            chkLan.Checked = (host == "0.0.0.0" || host == "::" || host == "*");
-            suppressLanEvent = false;
+            if (models.Count == 0)
+            {
+                models.Add("marvis/Deepseek-V4.1flash-261017");
+                models.Add("marvis/DeepSeek-V4.1flash-1017");
+            }
             txtKey.Text = apiKey;
+            if (txtPort != null) txtPort.Text = Convert.ToString(port);
+            if (txtModels != null) txtModels.Text = string.Join("\r\n", models.ToArray());
+            EnsureAutoStartPath();
+            if (chkAutoStart != null) { suppressAutoStart = true; chkAutoStart.Checked = AutoStartEnabled(); suppressAutoStart = false; }
             UpdateBaseUrl();
         }
 
         void UpdateBaseUrl()
         {
-            string h = (host == "0.0.0.0" || host == "::" || host == "*") ? GetLanIp() : "127.0.0.1";
-            txtBase.Text = "http://" + h + ":" + port + "/v1";
+            bool lan = LanEnabled;
+            List<LanCandidate> cands = GetLanCandidates();
+            // 同一网络内的设备通常接在无线网卡/热点侧，优先用无线地址；没开无线时才退到有线地址
+            string h = (lan && cands.Count > 0) ? cands[0].Ip : "127.0.0.1";
+            string auto = "http://" + h + ":" + port + "/v1";
+            if (txtBase != null && !txtBase.Focused) txtBase.Text = string.IsNullOrEmpty(publicBaseUrl) ? auto : publicBaseUrl;
+            if (btnLan != null)
+            {
+                btnLan.Text = lan ? "局域网访问：已开启（同一网络内的设备可连）" : "局域网访问：已关闭（仅本机可连）";
+                btnLan.BackColor = lan ? Color.FromArgb(225, 245, 225) : SystemColors.Control;
+            }
+            if (lblLanInfo != null)
+            {
+                if (!lan)
+                {
+                    lblLanInfo.Text = "监听 127.0.0.1:" + port + " · 仅本机可连";
+                    lblLanInfo.ForeColor = Color.DimGray;
+                }
+                else if (cands.Count == 0)
+                {
+                    lblLanInfo.Text = "监听 0.0.0.0:" + port + " · 未检测到局域网 IP（同一网络内暂无可用地址）";
+                    lblLanInfo.ForeColor = Color.Firebrick;
+                }
+                else
+                {
+                    lblLanInfo.Text = "监听 0.0.0.0:" + port + " · 本机地址 " + cands[0].Ip + "（" + cands[0].Alias + "）";
+                    lblLanInfo.ForeColor = Color.FromArgb(0, 128, 0);
+                }
+                if (lanTip == null) lanTip = new ToolTip();
+                string tip = "同一网络内的设备才能直接访问；跨网络请在 Base URL 里填隧道 / 域名地址。Windows 当前可用地址：\n";
+                for (int i = 0; i < cands.Count && i < 6; i++)
+                {
+                    tip += "  " + cands[i].Ip + "（" + cands[i].Alias + (cands[i].HasGateway ? "，有网关" : "") + "）\n";
+                }
+                lanTip.SetToolTip(lblLanInfo, tip);
+            }
         }
 
         void SaveHostSetting(string newHost)
@@ -200,34 +329,255 @@ namespace MarvisProxy
                 if (d == null) d = new Dictionary<string, object>();
                 d["host"] = newHost;
                 if (!d.ContainsKey("port")) d["port"] = port;
-                File.WriteAllText(ConfigFile, json.Serialize(d), Encoding.UTF8);
+                // 原子写：先写临时文件再替换，避免服务端读到半截 JSON 后把 host 改回默认值
+                string tmpFile = ConfigFile + ".tmp";
+                File.WriteAllText(tmpFile, json.Serialize(d), new UTF8Encoding(false));
+                if (File.Exists(ConfigFile)) File.Replace(tmpFile, ConfigFile, null);
+                else File.Move(tmpFile, ConfigFile);
                 host = newHost;
                 UpdateBaseUrl();
             }
             catch (Exception ex) { lblStatus.Text = "保存配置失败：" + ex.Message; }
         }
 
-        static string GetLanIp()
+        void SaveConfigPartial(Dictionary<string, object> patch)
         {
+            Directory.CreateDirectory(DataDir);
+            Dictionary<string, object> d = null;
+            if (File.Exists(ConfigFile))
+            {
+                try { d = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(ConfigFile, Encoding.UTF8)); } catch { d = null; }
+            }
+            if (d == null) d = new Dictionary<string, object>();
+            foreach (KeyValuePair<string, object> kv in patch) d[kv.Key] = kv.Value;
+            if (!d.ContainsKey("apiKey")) d["apiKey"] = apiKey;
+            if (!d.ContainsKey("port")) d["port"] = port;
+            if (!d.ContainsKey("host")) d["host"] = host;
+            if (!d.ContainsKey("publicBaseUrl")) d["publicBaseUrl"] = publicBaseUrl;
+            if (!d.ContainsKey("models")) d["models"] = models;
+            string tmpFile = ConfigFile + ".tmp";
+            File.WriteAllText(tmpFile, json.Serialize(d), new UTF8Encoding(false));
+            if (File.Exists(ConfigFile)) File.Replace(tmpFile, ConfigFile, null);
+            else File.Move(tmpFile, ConfigFile);
+        }
+
+        void RestartServer()
+        {
+            StopServer();
+            Thread.Sleep(300);
+            StartServer();
+            UpdateStatus();
+        }
+
+        void ApplyPort()
+        {
+            int p;
+            if (!int.TryParse(txtPort.Text.Trim(), out p) || p < 1 || p > 65535)
+            {
+                MessageBox.Show("端口要在 1-65535 之间。", "端口", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtPort.Text = Convert.ToString(port);
+                return;
+            }
+            if (p == port) { lblStatus.Text = "状态：端口未变化"; return; }
+            port = p;
+            try { SaveConfigPartial(new Dictionary<string, object> { { "port", port } }); }
+            catch (Exception ex) { lblStatus.Text = "状态：保存端口失败 " + ex.Message; return; }
+            RestartServer();
+            UpdateBaseUrl();
+            lblStatus.Text = "状态：端口已改为 " + port + "，Base URL 已更新";
+        }
+
+        string BuildAutoBaseUrl()
+        {
+            List<LanCandidate> cands = GetLanCandidates();
+            string h = (LanEnabled && cands.Count > 0) ? cands[0].Ip : "127.0.0.1";
+            return "http://" + h + ":" + port + "/v1";
+        }
+
+        // Base URL 输入框离焦时保存：填的是自动地址就视为“自动”，否则记为自定义地址
+        void ApplyBaseUrl()
+        {
+            if (txtBase == null) return;
+            string v = txtBase.Text.Trim();
+            if (v.Length == 0 || string.Equals(v, BuildAutoBaseUrl(), StringComparison.OrdinalIgnoreCase))
+            {
+                if (publicBaseUrl.Length != 0)
+                {
+                    publicBaseUrl = "";
+                    try { SaveConfigPartial(new Dictionary<string, object> { { "publicBaseUrl", "" } }); } catch { }
+                }
+                UpdateBaseUrl();
+                return;
+            }
+            if (!Regex.IsMatch(v, @"^https?://", RegexOptions.IgnoreCase))
+            {
+                MessageBox.Show("Base URL 要以 http:// 或 https:// 开头。", "Base URL", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                UpdateBaseUrl();
+                return;
+            }
+            publicBaseUrl = v;
+            try { SaveConfigPartial(new Dictionary<string, object> { { "publicBaseUrl", v } }); }
+            catch (Exception ex) { lblStatus.Text = "状态：保存 Base URL 失败 " + ex.Message; return; }
+            UpdateBaseUrl();
+            lblStatus.Text = "状态：Base URL 已保存，客户端用这个地址";
+        }
+
+        void ResetBaseUrl()
+        {
+            publicBaseUrl = "";
+            try { SaveConfigPartial(new Dictionary<string, object> { { "publicBaseUrl", "" } }); } catch { }
+            UpdateBaseUrl();
+            lblStatus.Text = "状态：Base URL 已恢复自动获取";
+        }
+
+        void SaveModels()
+        {
+            List<string> list = new List<string>();
+            string[] lines = txtModels.Text.Replace("\r", "").Split('\n');
+            foreach (string s0 in lines)
+            {
+                string s = s0.Trim();
+                if (s.Length > 0) list.Add(s);
+            }
+            if (list.Count == 0)
+            {
+                MessageBox.Show("至少要保留一个模型 ID。", "模型", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            models = list;
+            try { SaveConfigPartial(new Dictionary<string, object> { { "models", models } }); }
+            catch (Exception ex) { lblStatus.Text = "状态：保存模型失败 " + ex.Message; return; }
+            RestartServer();
+            lblStatus.Text = "状态：模型列表已保存，服务已重启";
+        }
+
+        void RegenKey()
+        {
+            if (MessageBox.Show("重新生成后旧 API Key 立刻失效，客户端里填的也要一起改。继续？", "重新生成 API Key", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+            byte[] buf = new byte[20];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) { rng.GetBytes(buf); }
+            StringBuilder sb = new StringBuilder();
+            sb.Append("sk-marvis-");
+            for (int i = 0; i < buf.Length; i++) sb.Append(buf[i].ToString("x2"));
+            apiKey = sb.ToString();
+            txtKey.Text = apiKey;
+            try { SaveConfigPartial(new Dictionary<string, object> { { "apiKey", apiKey } }); }
+            catch (Exception ex) { lblStatus.Text = "状态：保存密钥失败 " + ex.Message; return; }
+            try { Clipboard.SetText(apiKey); } catch { }
+            RestartServer();
+            lblStatus.Text = "状态：API Key 已重新生成（已复制到剪贴板）";
+        }
+
+        // 程序被移动或重装后，注册表里的自启路径会失效：启动时按当前路径纠正一次
+        static void EnsureAutoStartPath()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"SoftwareMicrosoftWindowsCurrentVersionRun", true))
+                {
+                    if (k == null) return;
+                    string cur = k.GetValue("MarvisProxy") as string;
+                    if (cur == null) return;
+                    string want = "\"" + Application.ExecutablePath + "\" --tray";
+                    if (cur != want) k.SetValue("MarvisProxy", want);
+                }
+            }
+            catch { }
+        }
+
+        static bool AutoStartEnabled()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", false))
+                {
+                    if (k == null) return false;
+                    return k.GetValue("MarvisProxy") != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        void SetAutoStart(bool on)
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (k == null) { lblStatus.Text = "状态：写入开机自启失败（注册表不可写）"; return; }
+                    if (on) k.SetValue("MarvisProxy", "\"" + Application.ExecutablePath + "\" --tray");
+                    else k.DeleteValue("MarvisProxy", false);
+                }
+                try { SaveConfigPartial(new Dictionary<string, object> { { "autoStart", on } }); } catch { }
+                lblStatus.Text = on ? "状态：已开启开机自启（开机自动运行到托盘）" : "状态：已关闭开机自启";
+            }
+            catch (Exception ex) { lblStatus.Text = "状态：开机自启设置失败 " + ex.Message; }
+        }
+
+        bool LanEnabled
+        {
+            get { return host == "0.0.0.0" || host == "::" || host == "*"; }
+        }
+
+        class LanCandidate
+        {
+            public string Ip;
+            public string Alias;
+            public bool Wireless;
+            public bool HasGateway;
+        }
+
+        static List<LanCandidate> GetLanCandidates()
+        {
+            List<LanCandidate> list = new List<LanCandidate>();
             try
             {
                 foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
                     if (ni.OperationalStatus != OperationalStatus.Up) continue;
                     if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    bool hasGateway = false;
+                    try
+                    {
+                        foreach (GatewayIPAddressInformation gw in ni.GetIPProperties().GatewayAddresses)
+                        {
+                            if (gw.Address != null && !gw.Address.ToString().StartsWith("0.")) { hasGateway = true; break; }
+                        }
+                    }
+                    catch { }
+                    // 同一网络内的设备通常接在无线网卡或热点侧：无线优先，其次是有默认网关的网卡
+                    bool wireless = ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211
+                        || ni.Name.IndexOf("Wi-Fi", StringComparison.OrdinalIgnoreCase) >= 0
+                        || ni.Name.IndexOf("WLAN", StringComparison.OrdinalIgnoreCase) >= 0;
                     foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses)
                     {
-                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
-                        {
-                            string ip = ua.Address.ToString();
-                            if (ip.StartsWith("169.254.")) continue;
-                            return ip;
-                        }
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        string ip = ua.Address.ToString();
+                        if (ip == "127.0.0.1" || ip.StartsWith("169.254.")) continue;
+                        LanCandidate c = new LanCandidate();
+                        c.Ip = ip;
+                        c.Alias = ni.Name;
+                        c.Wireless = wireless;
+                        c.HasGateway = hasGateway;
+                        list.Add(c);
                     }
                 }
             }
             catch { }
-            return "127.0.0.1";
+            list.Sort(delegate(LanCandidate a, LanCandidate b)
+            {
+                int ka = (a.Wireless ? 0 : 4) + (a.HasGateway ? 0 : 2);
+                int kb = (b.Wireless ? 0 : 4) + (b.HasGateway ? 0 : 2);
+                return ka.CompareTo(kb);
+            });
+            return list;
+        }
+
+        static string GetLanIp()
+        {
+            List<LanCandidate> list = GetLanCandidates();
+            return list.Count == 0 ? "127.0.0.1" : list[0].Ip;
         }
 
         static bool PortOpen(int p)
@@ -291,7 +641,7 @@ namespace MarvisProxy
 
         void AppendLog(string line)
         {
-            lock (logLock) { try { File.AppendAllText(LogFile, line + Environment.NewLine, Encoding.UTF8); } catch { } }
+            lock (logLock) { try { File.AppendAllText(LogFile, line + Environment.NewLine, new UTF8Encoding(false)); } catch { } }
         }
 
         void StartServer()
@@ -316,6 +666,9 @@ namespace MarvisProxy
                 psi.RedirectStandardError = true;
                 psi.EnvironmentVariables["MARVIS_ADMIN_TOKEN"] = adminToken;
                 psi.EnvironmentVariables["MARVIS_PROXY_DATA"] = DataDir;
+                // 监听地址与密钥以窗口内状态为准，不依赖服务端读文件的时序
+                psi.EnvironmentVariables["MARVIS_PROXY_HOST"] = host;
+                psi.EnvironmentVariables["MARVIS_PROXY_API_KEY"] = apiKey;
                 proc = new Process();
                 proc.StartInfo = psi;
                 proc.OutputDataReceived += (s, e) => { };
@@ -435,20 +788,76 @@ namespace MarvisProxy
             try
             {
                 Dictionary<string, object> d = json.Deserialize<Dictionary<string, object>>(resp);
-                if (d == null || !d.ContainsKey("accounts")) return;
-                object[] arr = (object[])d["accounts"];
-                StringBuilder sb = new StringBuilder();
-                foreach (object o in arr)
+                if (d == null || !d.ContainsKey("accounts"))
                 {
-                    Dictionary<string, object> a = (Dictionary<string, object>)o;
-                    string label = Convert.ToString(a["label"]);
-                    long exp = Convert.ToInt64(a["expires"]);
-                    string when = exp > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(exp).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "未知";
-                    sb.AppendLine(label + "    过期：" + when);
+                    RenderAccounts(new List<string>(), new List<string>(), 0);
+                    return;
                 }
-                txtAccounts.Text = sb.ToString();
+                // 注意：JavaScriptSerializer 把数组反序列化成 ArrayList，不是 object[]，必须按 IEnumerable 遍历。
+                System.Collections.IEnumerable arr = d["accounts"] as System.Collections.IEnumerable;
+                List<string> lines = new List<string>();
+                List<string> keys = new List<string>();
+                int readyCount = 0;
+                if (arr != null)
+                {
+                    foreach (object o in arr)
+                    {
+                        try
+                        {
+                            Dictionary<string, object> a = o as Dictionary<string, object>;
+                            if (a == null) continue;
+                            string key = a.ContainsKey("key") ? Convert.ToString(a["key"]) : "";
+                            string label = a.ContainsKey("label") ? Convert.ToString(a["label"]) : "账号";
+                            string ltype = a.ContainsKey("loginType") ? Convert.ToString(a["loginType"]) : "1";
+                            string typeName = ltype == "2" ? "微信" : (ltype == "1" ? "QQ" : "登录");
+                            long exp = a.ContainsKey("expires") ? Convert.ToInt64(a["expires"]) : 0;
+                            long cd = a.ContainsKey("cooldownMs") ? Convert.ToInt64(a["cooldownMs"]) : 0;
+                            string lastError = a.ContainsKey("lastError") ? Convert.ToString(a["lastError"]) : "";
+                            string when = exp > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(exp).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "未知";
+                            string state = cd > 0 ? ("冷却 " + Math.Ceiling(cd / 1000.0) + " 秒") : "可用";
+                            if (cd <= 0) readyCount++;
+                            lines.Add(label + "  ｜" + typeName + "｜" + state + "｜令牌至 " + when + "（自动续期）" + (String.IsNullOrEmpty(lastError) ? "" : "｜" + lastError));
+                            keys.Add(key);
+                        }
+                        catch { }
+                    }
+                }
+                RenderAccounts(lines, keys, readyCount);
             }
             catch { }
+        }
+
+        void RenderAccounts(List<string> lines, List<string> keys, int readyCount)
+        {
+            string joined = String.Join("\n", lines.ToArray());
+            if (joined != lastAccountsText) // 内容变化才重建，避免选中项闪掉
+            {
+                int sel = lstAccounts.SelectedIndex;
+                lastAccountsText = joined;
+                accountKeys.Clear();
+                accountKeys.AddRange(keys);
+                lstAccounts.BeginUpdate();
+                lstAccounts.Items.Clear();
+                foreach (string s in lines) lstAccounts.Items.Add(s);
+                lstAccounts.EndUpdate();
+                if (sel >= 0 && sel < lstAccounts.Items.Count) lstAccounts.SelectedIndex = sel;
+            }
+            int total = keys.Count;
+            lblAccountInfo.Text = total == 0
+                ? "账号 0 个"
+                : ("账号 " + total + " 个\r\n可用 " + readyCount + " 个\r\n自动轮换：开\r\n自动续期：开");
+        }
+
+        void RemoveSelectedAccount()
+        {
+            int i = lstAccounts.SelectedIndex;
+            if (i < 0 || i >= accountKeys.Count) { lblAccountInfo.Text = "先选中一个账号"; return; }
+            string key = accountKeys[i];
+            string shown = Convert.ToString(lstAccounts.Items[i]);
+            if (MessageBox.Show("确定移除这个账号？\r\n" + shown + "\r\n\r\n只删除本机保存的登录态，不影响腾讯账号本身。", "Marvis Proxy", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            Http("POST", "http://127.0.0.1:" + port + "/admin/accounts/remove", "{\"key\":" + json.Serialize(key) + "}", true, 3000);
+            lastAccountsText = "";
+            LoadAccounts();
         }
 
         void UpdateStatus()
@@ -456,9 +865,12 @@ namespace MarvisProxy
             bool alive = PortOpen(port);
             if (alive)
             {
-                lblStatus.Text = "状态：运行中  |  " + txtBase.Text + "  |  模型 2 个";
+                int modelCount = 0;
+                foreach (string ln in txtModels.Text.Replace("\r\n", "\n").Split('\n')) if (ln.Trim().Length > 0) modelCount++;
+                lblStatus.Text = "状态：运行中  |  " + txtBase.Text + "  |  模型 " + modelCount + " 个";
                 lblStatus.ForeColor = Color.FromArgb(0, 128, 0);
-                if (tickCount % 5 == 0) LoadAccounts();
+                if (tickCount % 2 == 0) LoadAccounts();
+                if (tickCount % 5 == 0) UpdateBaseUrl();
             }
             else
             {
@@ -468,6 +880,15 @@ namespace MarvisProxy
             tickCount++;
             btnStart.Enabled = !alive;
             btnStop.Enabled = alive;
+            btnRemoveAccount.Enabled = alive && accountKeys.Count > 0;
+        }
+
+        void ClearLog()
+        {
+            if (MessageBox.Show("确定清空日志？界面和日志文件都会清空。", "清除日志", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            try { Directory.CreateDirectory(DataDir); File.WriteAllText(LogFile, "", new UTF8Encoding(false)); } catch { }
+            lastLogText = "";
+            txtLog.Text = "";
         }
 
         void RefreshLog()
@@ -479,6 +900,8 @@ namespace MarvisProxy
                 using (FileStream fs = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 using (StreamReader sr = new StreamReader(fs, Encoding.UTF8)) { all = sr.ReadToEnd(); }
                 if (all.Length > 4000) all = all.Substring(all.Length - 4000);
+                // 服务端写的是 \n，Windows TextBox 需要 \r\n 才会换行
+                all = all.Replace("\r\n", "\n").Replace("\n", "\r\n");
                 if (all != lastLogText) { lastLogText = all; txtLog.Text = all; txtLog.SelectionStart = txtLog.Text.Length; txtLog.ScrollToCaret(); }
             }
             catch { }
