@@ -66,6 +66,12 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.3
 
 ## 更新日志
 
+### v1.4.2
+
+- 新增「上游代理」设置：可填 HTTP 代理（如 http://127.0.0.1:7890）让访问腾讯 Marvis 的出口流量走代理换 IP，留空 / 点「直连」恢复直连
+- 服务端以 Node 24 的 --use-env-proxy 启动，配合 HTTPS_PROXY / HTTP_PROXY（NO_PROXY 保护本机回环）
+- 用于降低「同一出口 IP 多账号被一起风控」的风险
+
 ### v1.4.1
 
 - 账号令牌后台自动续期：每 60 秒检查一次，剩余不足 30 分钟就主动刷新；失败后 10 分钟再试。微信 access_token 上游只有 2 小时，但会自动续期，不再需要重新登录

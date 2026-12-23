@@ -14,8 +14,8 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
 [assembly: AssemblyTitle("Marvis Proxy")]
 [assembly: AssemblyProduct("Marvis Proxy")]
 
@@ -23,7 +23,7 @@ namespace MarvisProxy
 {
     public class MainForm : Form
     {
-    const string AppVersion = "1.4.1";
+    const string AppVersion = "1.4.2";
         static readonly string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string NodeExe = Path.Combine(ExeDir, @"runtime\node.exe");
         static readonly string ServerJs = Path.Combine(ExeDir, @"server\server.mjs");
@@ -41,15 +41,16 @@ namespace MarvisProxy
         int tickCount = 0;
 
         Label lblStatus;
-        TextBox txtBase, txtKey, txtModels, txtLog, txtPort;
+        TextBox txtBase, txtKey, txtModels, txtLog, txtPort, txtProxy;
         CheckBox chkAutoStart;
         NotifyIcon tray;
         bool exiting = false;
         bool suppressAutoStart = false;
         string publicBaseUrl = "";
+        string proxy = "";
         List<string> models = new List<string>();
         ListBox lstAccounts;
-        Button btnLan, btnClearLog, btnSaveModels, btnApplyPort, btnAutoBase, btnRegenKey;
+        Button btnLan, btnClearLog, btnSaveModels, btnApplyPort, btnAutoBase, btnRegenKey, btnApplyProxy, btnClearProxy;
         Label lblLanInfo;
         ToolTip lanTip;
         Button btnStart, btnStop, btnCopyBase, btnCopyKey, btnCopyAll, btnOpenLog, btnRefresh, btnQq, btnWx, btnCancelLogin, btnOpenData, btnRemoveAccount;
@@ -66,7 +67,7 @@ namespace MarvisProxy
         {
             Text = "Marvis Proxy " + AppVersion + " — 腾讯 Marvis 本地 OpenAI 兼容反代";
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-            ClientSize = new Size(640, 760);
+            ClientSize = new Size(640, 816);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -150,26 +151,31 @@ namespace MarvisProxy
             Controls.Add(txtModels);
             btnSaveModels = new Button(); btnSaveModels.Text = "保存模型"; btnSaveModels.Location = new Point(504, 254); btnSaveModels.Size = new Size(120, 26); btnSaveModels.Click += (s, e) => SaveModels(); Controls.Add(btnSaveModels);
 
-            btnStart = new Button(); btnStart.Text = "启动服务"; btnStart.Location = new Point(16, 308); btnStart.Size = new Size(100, 30); btnStart.Click += (s, e) => { StartServer(); UpdateStatus(); }; Controls.Add(btnStart);
-            btnStop = new Button(); btnStop.Text = "停止服务"; btnStop.Location = new Point(124, 308); btnStop.Size = new Size(100, 30); btnStop.Click += (s, e) => { StopServer(); UpdateStatus(); }; Controls.Add(btnStop);
-            btnRefresh = new Button(); btnRefresh.Text = "刷新状态"; btnRefresh.Location = new Point(232, 308); btnRefresh.Size = new Size(100, 30); btnRefresh.Click += (s, e) => { LoadConfig(); UpdateStatus(); }; Controls.Add(btnRefresh);
-            btnOpenLog = new Button(); btnOpenLog.Text = "打开日志"; btnOpenLog.Location = new Point(340, 308); btnOpenLog.Size = new Size(100, 30); btnOpenLog.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("notepad.exe", "\"" + LogFile + "\""); } catch { } }; Controls.Add(btnOpenLog);
-            btnOpenData = new Button(); btnOpenData.Text = "数据目录"; btnOpenData.Location = new Point(448, 308); btnOpenData.Size = new Size(100, 30); btnOpenData.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("explorer.exe", DataDir); } catch { } }; Controls.Add(btnOpenData);
+            Label lproxy = new Label(); lproxy.Text = "上游代理（可选，HTTP 代理；如 http://127.0.0.1:7890，留空 = 直连）"; lproxy.Location = new Point(16, 304); lproxy.Size = new Size(600, 20); Controls.Add(lproxy);
+            txtProxy = new TextBox(); txtProxy.Location = new Point(16, 326); txtProxy.Size = new Size(420, 25); Controls.Add(txtProxy);
+            btnApplyProxy = new Button(); btnApplyProxy.Text = "保存代理"; btnApplyProxy.Location = new Point(440, 326); btnApplyProxy.Size = new Size(80, 25); btnApplyProxy.Click += (s, e) => ApplyProxy(); Controls.Add(btnApplyProxy);
+            btnClearProxy = new Button(); btnClearProxy.Text = "直连"; btnClearProxy.Location = new Point(524, 326); btnClearProxy.Size = new Size(100, 25); btnClearProxy.Click += (s, e) => { txtProxy.Text = ""; ApplyProxy(); }; Controls.Add(btnClearProxy);
 
-            Label l5 = new Label(); l5.Text = "账号登录（QQ / 微信，点按钮会弹出专用浏览器窗口，扫码授权完成后自动登录并关闭窗口）"; l5.Location = new Point(16, 350); l5.Size = new Size(608, 20); Controls.Add(l5);
-            btnQq = new Button(); btnQq.Text = "QQ 登录"; btnQq.Location = new Point(16, 374); btnQq.Size = new Size(100, 30); btnQq.Click += (s, e) => BeginLogin("QC"); Controls.Add(btnQq);
-            btnWx = new Button(); btnWx.Text = "微信登录"; btnWx.Location = new Point(124, 374); btnWx.Size = new Size(100, 30); btnWx.Click += (s, e) => BeginLogin("WX"); Controls.Add(btnWx);
-            btnCancelLogin = new Button(); btnCancelLogin.Text = "取消登录"; btnCancelLogin.Location = new Point(232, 374); btnCancelLogin.Size = new Size(100, 30); btnCancelLogin.Click += (s, e) => CancelLogin(); Controls.Add(btnCancelLogin);
-            lblLogin = new Label(); lblLogin.Location = new Point(340, 378); lblLogin.Size = new Size(284, 30); lblLogin.ForeColor = Color.DimGray; lblLogin.Text = ""; Controls.Add(lblLogin);
+            btnStart = new Button(); btnStart.Text = "启动服务"; btnStart.Location = new Point(16, 364); btnStart.Size = new Size(100, 30); btnStart.Click += (s, e) => { StartServer(); UpdateStatus(); }; Controls.Add(btnStart);
+            btnStop = new Button(); btnStop.Text = "停止服务"; btnStop.Location = new Point(124, 364); btnStop.Size = new Size(100, 30); btnStop.Click += (s, e) => { StopServer(); UpdateStatus(); }; Controls.Add(btnStop);
+            btnRefresh = new Button(); btnRefresh.Text = "刷新状态"; btnRefresh.Location = new Point(232, 364); btnRefresh.Size = new Size(100, 30); btnRefresh.Click += (s, e) => { LoadConfig(); UpdateStatus(); }; Controls.Add(btnRefresh);
+            btnOpenLog = new Button(); btnOpenLog.Text = "打开日志"; btnOpenLog.Location = new Point(340, 364); btnOpenLog.Size = new Size(100, 30); btnOpenLog.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("notepad.exe", "\"" + LogFile + "\""); } catch { } }; Controls.Add(btnOpenLog);
+            btnOpenData = new Button(); btnOpenData.Text = "数据目录"; btnOpenData.Location = new Point(448, 364); btnOpenData.Size = new Size(100, 30); btnOpenData.Click += (s, e) => { try { Directory.CreateDirectory(DataDir); Process.Start("explorer.exe", DataDir); } catch { } }; Controls.Add(btnOpenData);
 
-            Label l6 = new Label(); l6.Text = "已登录账号（多个账号自动轮换；某个账号异常会自动切换到下一个）"; l6.Location = new Point(16, 416); l6.Size = new Size(608, 20); Controls.Add(l6);
-            lstAccounts = new ListBox(); lstAccounts.Location = new Point(16, 438); lstAccounts.Size = new Size(500, 120); lstAccounts.SelectionMode = SelectionMode.One; lstAccounts.HorizontalScrollbar = true; Controls.Add(lstAccounts);
-            btnRemoveAccount = new Button(); btnRemoveAccount.Text = "移除选中账号"; btnRemoveAccount.Location = new Point(524, 438); btnRemoveAccount.Size = new Size(100, 30); btnRemoveAccount.Click += (s, e) => RemoveSelectedAccount(); Controls.Add(btnRemoveAccount);
-            lblAccountInfo = new Label(); lblAccountInfo.Location = new Point(524, 474); lblAccountInfo.Size = new Size(100, 84); lblAccountInfo.ForeColor = Color.DimGray; lblAccountInfo.Text = "账号 0 个"; Controls.Add(lblAccountInfo);
+            Label l5 = new Label(); l5.Text = "账号登录（QQ / 微信，点按钮会弹出专用浏览器窗口，扫码授权完成后自动登录并关闭窗口）"; l5.Location = new Point(16, 406); l5.Size = new Size(608, 20); Controls.Add(l5);
+            btnQq = new Button(); btnQq.Text = "QQ 登录"; btnQq.Location = new Point(16, 430); btnQq.Size = new Size(100, 30); btnQq.Click += (s, e) => BeginLogin("QC"); Controls.Add(btnQq);
+            btnWx = new Button(); btnWx.Text = "微信登录"; btnWx.Location = new Point(124, 430); btnWx.Size = new Size(100, 30); btnWx.Click += (s, e) => BeginLogin("WX"); Controls.Add(btnWx);
+            btnCancelLogin = new Button(); btnCancelLogin.Text = "取消登录"; btnCancelLogin.Location = new Point(232, 430); btnCancelLogin.Size = new Size(100, 30); btnCancelLogin.Click += (s, e) => CancelLogin(); Controls.Add(btnCancelLogin);
+            lblLogin = new Label(); lblLogin.Location = new Point(340, 434); lblLogin.Size = new Size(284, 30); lblLogin.ForeColor = Color.DimGray; lblLogin.Text = ""; Controls.Add(lblLogin);
 
-            Label l4 = new Label(); l4.Text = "日志"; l4.Location = new Point(16, 566); l4.Size = new Size(100, 20); Controls.Add(l4);
-            btnClearLog = new Button(); btnClearLog.Text = "清除日志"; btnClearLog.Location = new Point(524, 562); btnClearLog.Size = new Size(100, 24); btnClearLog.Click += (s, e) => ClearLog(); Controls.Add(btnClearLog);
-            txtLog = new TextBox(); txtLog.Location = new Point(16, 588); txtLog.Size = new Size(608, 150); txtLog.Multiline = true; txtLog.ReadOnly = true; txtLog.ScrollBars = ScrollBars.Vertical; txtLog.Font = new Font("Consolas", 8.5F); Controls.Add(txtLog);
+            Label l6 = new Label(); l6.Text = "已登录账号（多个账号自动轮换；某个账号异常会自动切换到下一个）"; l6.Location = new Point(16, 472); l6.Size = new Size(608, 20); Controls.Add(l6);
+            lstAccounts = new ListBox(); lstAccounts.Location = new Point(16, 494); lstAccounts.Size = new Size(500, 120); lstAccounts.SelectionMode = SelectionMode.One; lstAccounts.HorizontalScrollbar = true; Controls.Add(lstAccounts);
+            btnRemoveAccount = new Button(); btnRemoveAccount.Text = "移除选中账号"; btnRemoveAccount.Location = new Point(524, 494); btnRemoveAccount.Size = new Size(100, 30); btnRemoveAccount.Click += (s, e) => RemoveSelectedAccount(); Controls.Add(btnRemoveAccount);
+            lblAccountInfo = new Label(); lblAccountInfo.Location = new Point(524, 530); lblAccountInfo.Size = new Size(100, 84); lblAccountInfo.ForeColor = Color.DimGray; lblAccountInfo.Text = "账号 0 个"; Controls.Add(lblAccountInfo);
+
+            Label l4 = new Label(); l4.Text = "日志"; l4.Location = new Point(16, 622); l4.Size = new Size(100, 20); Controls.Add(l4);
+            btnClearLog = new Button(); btnClearLog.Text = "清除日志"; btnClearLog.Location = new Point(524, 618); btnClearLog.Size = new Size(100, 24); btnClearLog.Click += (s, e) => ClearLog(); Controls.Add(btnClearLog);
+            txtLog = new TextBox(); txtLog.Location = new Point(16, 644); txtLog.Size = new Size(608, 150); txtLog.Multiline = true; txtLog.ReadOnly = true; txtLog.ScrollBars = ScrollBars.Vertical; txtLog.Font = new Font("Consolas", 8.5F); Controls.Add(txtLog);
 
             LoadConfig();
 
@@ -230,6 +236,7 @@ namespace MarvisProxy
         {
             apiKey = ""; host = "127.0.0.1"; port = 3426;
             publicBaseUrl = "";
+            proxy = "";
             models = new List<string>();
             try
             {
@@ -247,6 +254,7 @@ namespace MarvisProxy
                         }
                         if (d.ContainsKey("host") && d["host"] != null) host = Convert.ToString(d["host"]);
                         if (d.ContainsKey("publicBaseUrl") && d["publicBaseUrl"] != null) publicBaseUrl = Convert.ToString(d["publicBaseUrl"]);
+                        if (d.ContainsKey("proxy") && d["proxy"] != null) proxy = Convert.ToString(d["proxy"]);
                         if (d.ContainsKey("models") && d["models"] != null)
                         {
                             System.Collections.IEnumerable arr = d["models"] as System.Collections.IEnumerable;
@@ -270,6 +278,7 @@ namespace MarvisProxy
             }
             txtKey.Text = apiKey;
             if (txtPort != null) txtPort.Text = Convert.ToString(port);
+            if (txtProxy != null) txtProxy.Text = proxy;
             if (txtModels != null) txtModels.Text = string.Join("\r\n", models.ToArray());
             EnsureAutoStartPath();
             if (chkAutoStart != null) { suppressAutoStart = true; chkAutoStart.Checked = AutoStartEnabled(); suppressAutoStart = false; }
@@ -355,6 +364,7 @@ namespace MarvisProxy
             if (!d.ContainsKey("host")) d["host"] = host;
             if (!d.ContainsKey("publicBaseUrl")) d["publicBaseUrl"] = publicBaseUrl;
             if (!d.ContainsKey("models")) d["models"] = models;
+            if (!d.ContainsKey("proxy")) d["proxy"] = proxy;
             string tmpFile = ConfigFile + ".tmp";
             File.WriteAllText(tmpFile, json.Serialize(d), new UTF8Encoding(false));
             if (File.Exists(ConfigFile)) File.Replace(tmpFile, ConfigFile, null);
@@ -367,6 +377,23 @@ namespace MarvisProxy
             Thread.Sleep(300);
             StartServer();
             UpdateStatus();
+        }
+
+        void ApplyProxy()
+        {
+            string v = txtProxy.Text.Trim();
+            if (v.Length > 0 && !Regex.IsMatch(v, @"^https?://", RegexOptions.IgnoreCase))
+            {
+                MessageBox.Show("代理地址要以 http:// 开头，例如 http://127.0.0.1:7890（socks5 暂不支持）。", "上游代理", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtProxy.Text = proxy;
+                return;
+            }
+            proxy = v;
+            try { SaveConfigPartial(new Dictionary<string, object> { { "proxy", v } }); }
+            catch (Exception ex) { lblStatus.Text = "状态：保存代理失败 " + ex.Message; return; }
+            RestartServer();
+            UpdateStatus();
+            lblStatus.Text = v.Length > 0 ? "状态：上游代理已保存并重启服务（" + v + "）" : "状态：已切换为直连并重启服务";
         }
 
         void ApplyPort()
@@ -658,7 +685,9 @@ namespace MarvisProxy
             try
             {
                 Directory.CreateDirectory(DataDir);
-                ProcessStartInfo psi = new ProcessStartInfo(NodeExe, "\"" + ServerJs + "\"");
+                string srvArgs = "\"" + ServerJs + "\"";
+                if (!string.IsNullOrEmpty(proxy)) srvArgs = "--use-env-proxy " + srvArgs;
+                ProcessStartInfo psi = new ProcessStartInfo(NodeExe, srvArgs);
                 psi.WorkingDirectory = ExeDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -669,6 +698,12 @@ namespace MarvisProxy
                 // 监听地址与密钥以窗口内状态为准，不依赖服务端读文件的时序
                 psi.EnvironmentVariables["MARVIS_PROXY_HOST"] = host;
                 psi.EnvironmentVariables["MARVIS_PROXY_API_KEY"] = apiKey;
+                if (!string.IsNullOrEmpty(proxy))
+                {
+                    psi.EnvironmentVariables["HTTPS_PROXY"] = proxy;
+                    psi.EnvironmentVariables["HTTP_PROXY"] = proxy;
+                    psi.EnvironmentVariables["NO_PROXY"] = "127.0.0.1,localhost,::1";
+                }
                 proc = new Process();
                 proc.StartInfo = psi;
                 proc.OutputDataReceived += (s, e) => { };
