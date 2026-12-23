@@ -66,6 +66,13 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.3
 
 ## 更新日志
 
+### v1.2.0
+
+- 防封号：上游请求统一节流（相邻请求至少间隔 1.1–1.5 秒随机抖动），避免多路并发把账号打成高频
+- 防封号：命中 429/4100404 风控后，该账号进入指数退避冷却（15s 起，每次翻倍，最长 5 分钟），冷却期间优先用其它账号；全部账号冷却时返回 429 并带 retry-after
+- 修复：风控重试改用更稳的退避（1200ms、3500ms），每次重新现签 uskey 并换新 nonce
+- 管理接口 /admin/status 与 /admin/accounts 返回每个账号的 cooldownMs
+
 ### v1.1.4
 
 - 重写登录方式：`/admin/login/start` 由服务端自动拉起专用 Edge/Chrome 窗口（独立临时 profile + 随机 CDP 端口），轮询 `/json/list` 抓取回调地址（`marvis_oauth?...code=...`），自动换取登录态并关闭窗口；不再需要复制地址栏、剪贴板监听或粘贴回调地址（旧的 `/admin/login/callback` 端点已移除）

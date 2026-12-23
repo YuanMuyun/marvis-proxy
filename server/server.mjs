@@ -12,7 +12,7 @@ import { newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/de
 import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
-const VERSION = "1.1.4"
+const VERSION = "1.2.0"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -59,9 +59,10 @@ function loadConfig() {
     cfg.host = existed ? "0.0.0.0" : "127.0.0.1"
     changed = true
   }
-  if (process.env.MARVIS_PROXY_PORT) { cfg.port = Number(process.env.MARVIS_PROXY_PORT); changed = true }
-  if (process.env.MARVIS_PROXY_HOST) { cfg.host = process.env.MARVIS_PROXY_HOST; changed = true }
   if (changed) { try { writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2)) } catch {} }
+  // 环境变量只覆盖本次运行的监听参数，不回写 config.json（测试实例不会污染用户配置）
+  if (process.env.MARVIS_PROXY_PORT) cfg.port = Number(process.env.MARVIS_PROXY_PORT)
+  if (process.env.MARVIS_PROXY_HOST) cfg.host = process.env.MARVIS_PROXY_HOST
   return cfg
 }
 
@@ -161,12 +162,52 @@ async function ensureFresh(key, force = false) {
 }
 
 let rr = 0
+
+// ---- 上游节流与风控冷却（防止高频请求被判定为第三方批量调用） ----
+const UPSTREAM_MIN_GAP_MS = 1100      // 两次上游请求的最小间隔
+const UPSTREAM_JITTER_MS = 400        // 在最小间隔上追加的随机抖动上限
+const RISK_COOLDOWN_BASE_MS = 15_000  // 首次撞风控后的冷却
+const RISK_COOLDOWN_MAX_MS = 5 * 60_000
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+let upstreamChain = Promise.resolve()
+let upstreamLastAt = 0
+
+// 全局串行：同一时刻只有一个上游请求在飞，且相邻两次至少间隔 1.1~1.5 秒。
+function scheduleUpstream(task) {
+  const run = upstreamChain.then(async () => {
+    const gap = UPSTREAM_MIN_GAP_MS + Math.floor(Math.random() * UPSTREAM_JITTER_MS)
+    const wait = upstreamLastAt + gap - Date.now()
+    if (wait > 0) await sleep(wait)
+    upstreamLastAt = Date.now()
+    return await task()
+  })
+  upstreamChain = run.then(() => {}, () => {})
+  return run
+}
+
+// 账号冷却：连续撞风控时冷却时间翻倍，成功一次即清零。
+const cooldownUntil = new Map()
+const riskStrikes = new Map()
+function cooldownLeft(key) { return Math.max(0, (cooldownUntil.get(key) || 0) - Date.now()) }
+function markRiskBlocked(key) {
+  const n = (riskStrikes.get(key) || 0) + 1
+  riskStrikes.set(key, n)
+  const ms = Math.min(RISK_COOLDOWN_MAX_MS, RISK_COOLDOWN_BASE_MS * Math.pow(2, n - 1))
+  cooldownUntil.set(key, Date.now() + ms)
+  return ms
+}
+function clearRisk(key) { riskStrikes.delete(key); cooldownUntil.delete(key) }
+
 function pickOrder() {
   const keys = acctKeys()
-  const start = rr++
-  const order = []
-  for (let i = 0; i < keys.length; i++) order.push(keys[(start + i + keys.length) % keys.length])
-  return order
+  if (!keys.length) return []
+  const start = rr++ % keys.length
+  const rotated = []
+  for (let i = 0; i < keys.length; i++) rotated.push(keys[(start + i) % keys.length])
+  // 冷却中的账号排到最后（都冷却时由 handleChat 直接回 429 + Retry-After）
+  const ready = rotated.filter((k) => cooldownLeft(k) === 0)
+  const cooling = rotated.filter((k) => cooldownLeft(k) > 0)
+  return ready.concat(cooling)
 }
 
 function jsonRes(res, status, obj) {
@@ -205,6 +246,7 @@ function accountList() {
       nickname: a.metadata.nickname || "",
       loginType: a.metadata.loginType || "1",
       expires: a.expires || 0,
+      cooldownMs: cooldownLeft(k),
     }
   })
 }
@@ -325,39 +367,44 @@ async function handleChat(req, res, bodyText) {
   }
 
   let lastStatus = 502, lastText = ""
-  // 429/4100404 风控是上游偶发的：单账号时没有下一个 key 可切，必须在同一个账号上退避重试。
-  // 每次重试都重新 bundleFor() → 现签新的 uskey（uskey 是一次性的，复用会继续撞风控）。
-  const RETRY_DELAYS = [800, 2000]
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-  for (const key of pickOrder()) {
+  // 429/4100404 风控是上游偶发的：退避后重试，每次重试都重新 bundleFor() 现签新 uskey。
+  // 节流、冷却：同一时刻只放行一个上游请求（scheduleUpstream），连续撞风控的账号进入冷却。
+  const RETRY_DELAYS = [1200, 3500]
+
+  const order = pickOrder()
+  const ready = order.filter((k) => cooldownLeft(k) === 0)
+  if (order.length && !ready.length) {
+    const waitMs = Math.min(...order.map((k) => cooldownLeft(k)))
+    res.setHeader("retry-after", String(Math.max(1, Math.ceil(waitMs / 1000))))
+    return jsonRes(res, 429, { error: { message: "所有账号处于风控冷却中", type: "rate_limit_error" } })
+  }
+
+  for (const key of ready) {
     await ensureFresh(key)
+    let riskHit = false
     for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
-      if (attempt > 0) await sleep(RETRY_DELAYS[attempt - 1])
+      if (attempt > 0) await sleep(RETRY_DELAYS[attempt - 1] + Math.floor(Math.random() * 500))
       let upstream
       try {
-        const b = await bundleFor(key)
-        upstream = await b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: bodyText,
+        upstream = await scheduleUpstream(async () => {
+          const b = await bundleFor(key)
+          return await b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: bodyText,
+          })
         })
       } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); break }
 
       if (upstream.status === 401) {
+        lastStatus = 401; lastText = "sign_in_expired"
         const ok = await ensureFresh(key, true)
-        if (ok) {
-          try {
-            const b2 = await bundleFor(key)
-            upstream = await b2.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: bodyText,
-            })
-          } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); break }
-        }
+        if (!ok) break
+        continue
       }
 
       if (upstream.ok) {
+        clearRisk(key)
         res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || (isStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8") })
         if (upstream.body) {
           try { for await (const chunk of upstream.body) res.write(chunk) } catch (e) { log("[stream] err :: " + String(e && e.message || e)) }
@@ -369,12 +416,21 @@ async function handleChat(req, res, bodyText) {
       const txt = await upstream.text().catch(() => "")
       lastStatus = upstream.status; lastText = txt
       log("[chat] upstream status=" + upstream.status + " openid=" + key.slice(0, 6) + "... attempt=" + (attempt + 1))
-      const retryable = upstream.status === 429 || upstream.status === 401 || /risk_blocked|quota_exhausted|sign_in_expired|4100404|4100403|3000001/.test(txt)
-      if (!retryable) {
-        res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8" })
-        res.end(txt)
-        return
-      }
+
+      // 4100404 / risk_blocked：上游风控。退避重试；全部失败后该账号进入冷却。
+      if (upstream.status === 429 || /risk_blocked|4100404/.test(txt)) { riskHit = true; continue }
+      // 额度用尽 / 登录态过期：这个账号不可用，换下一个账号。
+      if (/quota_exhausted|sign_in_expired|4100403|3000001/.test(txt)) break
+      // 上游 5xx：也值得退避重试一两次。
+      if (upstream.status >= 500) continue
+      // 其余 4xx 原样透出。
+      res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8" })
+      res.end(txt)
+      return
+    }
+    if (riskHit) {
+      const ms = markRiskBlocked(key)
+      log("[risk] cooldown " + key.slice(0, 6) + "... " + Math.round(ms / 1000) + "s")
     }
   }
   jsonRes(res, lastStatus, { error: { message: lastText.slice(0, 500), type: "upstream_error" } })
