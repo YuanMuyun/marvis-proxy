@@ -59,12 +59,17 @@
 需要：Windows、.NET Framework 4.x 的 `csc.exe`（系统自带）、`node.exe`（≥ 20，构建脚本从 PATH 找）、[Inno Setup 6](https://jrsoftware.org/isdl.php)（可选，仅打包安装程序用）。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.0
+powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.1
 ```
 
 `build.ps1` 会编译 `gui\MarvisProxy.cs` → `dist\MarvisProxy.exe`，并（如果装了 Inno Setup）生成 `dist\MarvisProxy-Setup-<version>.exe`。
 
 ## 更新日志
+
+### v1.1.1
+
+- 登录体验：授权后浏览器停在 `yybadaccess.3g.qq.com/...code=...` 那个页面（显示 `-109 RC_PARAMS_INVALID` 是正常落地页，不是失败）—— 此时复制地址栏整条地址（Ctrl+C），Marvis Proxy 窗口会**自动检测剪贴板并完成登录**，不用再手动粘贴点按钮
+- 自动识别粘贴地址里的 `login_type`（WX/QC），避免登录类型错配
 
 ### v1.1.0
 
