@@ -59,12 +59,17 @@
 需要：Windows、.NET Framework 4.x 的 `csc.exe`（系统自带）、`node.exe`（≥ 20，构建脚本从 PATH 找）、[Inno Setup 6](https://jrsoftware.org/isdl.php)（可选，仅打包安装程序用）。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.2
+powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.3
 ```
 
 `build.ps1` 会编译 `gui\MarvisProxy.cs` → `dist\MarvisProxy.exe`，并（如果装了 Inno Setup）生成 `dist\MarvisProxy-Setup-<version>.exe`。
 
 ## 更新日志
+
+### v1.1.3
+
+- 修复：上游偶发 429 / 4100404 风控时，单账号不再直接把 429 抛给宿主——同一账号内退避重试（800ms、2000ms 各一次），每次重试重新现签 uskey 再发
+- 日志里上游状态会带 attempt 序号，便于区分首次失败与重试成功
 
 ### v1.1.2
 

@@ -11,7 +11,7 @@ import { authorizeUrl, parseCallback, pastedInputOf, stateOf, extractCode, devic
 import { createDeviceRegistry, newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/device.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
-const VERSION = "1.1.2"
+const VERSION = "1.1.3"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -308,49 +308,56 @@ async function handleChat(req, res, bodyText) {
   }
 
   let lastStatus = 502, lastText = ""
+  // 429/4100404 风控是上游偶发的：单账号时没有下一个 key 可切，必须在同一个账号上退避重试。
+  // 每次重试都重新 bundleFor() → 现签新的 uskey（uskey 是一次性的，复用会继续撞风控）。
+  const RETRY_DELAYS = [800, 2000]
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
   for (const key of pickOrder()) {
     await ensureFresh(key)
-    let upstream
-    try {
-      const b = await bundleFor(key)
-      upstream = await b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: bodyText,
-      })
-    } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); continue }
+    for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
+      if (attempt > 0) await sleep(RETRY_DELAYS[attempt - 1])
+      let upstream
+      try {
+        const b = await bundleFor(key)
+        upstream = await b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: bodyText,
+        })
+      } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); break }
 
-    if (upstream.status === 401) {
-      const ok = await ensureFresh(key, true)
-      if (ok) {
-        try {
-          const b2 = await bundleFor(key)
-          upstream = await b2.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: bodyText,
-          })
-        } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); continue }
+      if (upstream.status === 401) {
+        const ok = await ensureFresh(key, true)
+        if (ok) {
+          try {
+            const b2 = await bundleFor(key)
+            upstream = await b2.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: bodyText,
+            })
+          } catch (e) { lastStatus = 502; lastText = String(e && e.message || e); break }
+        }
       }
-    }
 
-    if (upstream.ok) {
-      res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || (isStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8") })
-      if (upstream.body) {
-        try { for await (const chunk of upstream.body) res.write(chunk) } catch (e) { log("[stream] err :: " + String(e && e.message || e)) }
+      if (upstream.ok) {
+        res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || (isStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8") })
+        if (upstream.body) {
+          try { for await (const chunk of upstream.body) res.write(chunk) } catch (e) { log("[stream] err :: " + String(e && e.message || e)) }
+        }
+        res.end()
+        return
       }
-      res.end()
-      return
-    }
 
-    const txt = await upstream.text().catch(() => "")
-    lastStatus = upstream.status; lastText = txt
-    log("[chat] upstream status=" + upstream.status + " openid=" + key.slice(0, 6) + "...")
-    const retryable = upstream.status === 429 || upstream.status === 401 || /risk_blocked|quota_exhausted|sign_in_expired|4100404|4100403|3000001/.test(txt)
-    if (!retryable) {
-      res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8" })
-      res.end(txt)
-      return
+      const txt = await upstream.text().catch(() => "")
+      lastStatus = upstream.status; lastText = txt
+      log("[chat] upstream status=" + upstream.status + " openid=" + key.slice(0, 6) + "... attempt=" + (attempt + 1))
+      const retryable = upstream.status === 429 || upstream.status === 401 || /risk_blocked|quota_exhausted|sign_in_expired|4100404|4100403|3000001/.test(txt)
+      if (!retryable) {
+        res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8" })
+        res.end(txt)
+        return
+      }
     }
   }
   jsonRes(res, lastStatus, { error: { message: lastText.slice(0, 500), type: "upstream_error" } })
