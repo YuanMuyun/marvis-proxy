@@ -14,8 +14,8 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.1.2.0")]
+[assembly: AssemblyFileVersion("1.1.2.0")]
 [assembly: AssemblyTitle("Marvis Proxy")]
 [assembly: AssemblyProduct("Marvis Proxy")]
 
@@ -23,7 +23,7 @@ namespace MarvisProxy
 {
     public class MainForm : Form
     {
-        const string AppVersion = "1.1.1";
+        const string AppVersion = "1.1.2";
         static readonly string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string NodeExe = Path.Combine(ExeDir, @"runtime\node.exe");
         static readonly string ServerJs = Path.Combine(ExeDir, @"server\server.mjs");
@@ -50,6 +50,7 @@ namespace MarvisProxy
         readonly object logLock = new object();
         string lastLogText = "";
         string lastClipboard = "";
+        bool loginPending = false;
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
 
         public MainForm()
@@ -124,6 +125,7 @@ namespace MarvisProxy
             txtLog = new TextBox(); txtLog.Location = new Point(16, 494); txtLog.Size = new Size(608, 150); txtLog.Multiline = true; txtLog.ReadOnly = true; txtLog.ScrollBars = ScrollBars.Vertical; txtLog.Font = new Font("Consolas", 8.5F); Controls.Add(txtLog);
 
             LoadConfig();
+            try { if (Clipboard.ContainsText()) lastClipboard = Clipboard.GetText().Trim(); } catch { }
 
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 1500;
@@ -372,6 +374,7 @@ namespace MarvisProxy
                 if (d != null && d.ContainsKey("url"))
                 {
                     pendingState = Convert.ToString(d["state"]);
+                    loginPending = true;
                     string url = Convert.ToString(d["url"]);
                     Process.Start(url);
                     lblStatus.Text = "状态：已打开授权页。授权后浏览器地址栏整条地址按 Ctrl+C 复制即可自动完成登录（也可粘贴后点「完成登录」）";
@@ -385,6 +388,7 @@ namespace MarvisProxy
         {
             try
             {
+                if (!loginPending) return;
                 if (!Clipboard.ContainsText()) return;
                 string clip = Clipboard.GetText().Trim();
                 if (clip.Length == 0 || clip == lastClipboard) return;
@@ -408,6 +412,8 @@ namespace MarvisProxy
             string body = json.Serialize(new Dictionary<string, object> { { "loginType", type }, { "pasted", pasted }, { "state", pendingState } });
             string resp = Http("POST", "http://127.0.0.1:" + port + "/admin/login/callback", body, true);
             lblStatus.Text = resp.IndexOf("\"ok\":true") >= 0 ? "状态：登录成功" : "登录失败：" + resp;
+            loginPending = false;
+            pendingState = "";
             txtPaste.Text = "";
             LoadAccounts();
         }

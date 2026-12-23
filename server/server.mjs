@@ -11,7 +11,7 @@ import { authorizeUrl, parseCallback, pastedInputOf, stateOf, extractCode, devic
 import { createDeviceRegistry, newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/device.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 
-const VERSION = "1.1.1"
+const VERSION = "1.1.2"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA

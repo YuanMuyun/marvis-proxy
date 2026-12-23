@@ -59,12 +59,17 @@
 需要：Windows、.NET Framework 4.x 的 `csc.exe`（系统自带）、`node.exe`（≥ 20，构建脚本从 PATH 找）、[Inno Setup 6](https://jrsoftware.org/isdl.php)（可选，仅打包安装程序用）。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.1
+powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.2
 ```
 
 `build.ps1` 会编译 `gui\MarvisProxy.cs` → `dist\MarvisProxy.exe`，并（如果装了 Inno Setup）生成 `dist\MarvisProxy-Setup-<version>.exe`。
 
 ## 更新日志
+
+### v1.1.2
+
+- 修复：剪贴板自动登录只在本次点击「微信登录/QQ 登录」后生效，启动时基线当前剪贴板，登录提交后即失效——不会再重放旧地址导致 `-107 RC_NO_AUTH_ERR` 刷屏
+- 登录结束后清空 pending state，重复提交同一回调地址不再触发
 
 ### v1.1.1
 
