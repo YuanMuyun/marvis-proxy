@@ -66,6 +66,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.3
 
 ## 更新日志
 
+### v1.2.1
+
+- 图标：程序与安装包改用 Marvis 官方图标（gui\\marvis.ico），窗口、任务栏、桌面快捷方式统一
+
+
 ### v1.2.0
 
 - 防封号：上游请求统一节流（相邻请求至少间隔 1.1–1.5 秒随机抖动），避免多路并发把账号打成高频

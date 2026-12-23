@@ -1,12 +1,13 @@
 ; Inno Setup script for Marvis Proxy
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.1"
 #endif
 #define MyAppName "Marvis Proxy"
 #define MyAppPublisher "Marvis Proxy contributors"
 #define MyAppExeName "MarvisProxy.exe"
 
 [Setup]
+SetupIconFile=..\gui\marvis.ico
 AppId={{7C3D5B1A-9E42-4F6B-8A1D-2C5E7F9A3B61}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
