@@ -14,8 +14,8 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.5.7.0")]
-[assembly: AssemblyFileVersion("1.5.7.0")]
+[assembly: AssemblyVersion("1.5.11.0")]
+[assembly: AssemblyFileVersion("1.5.11.0")]
 [assembly: AssemblyTitle("Marvis Proxy")]
 [assembly: AssemblyProduct("Marvis Proxy")]
 
@@ -23,7 +23,7 @@ namespace MarvisProxy
 {
     public class MainForm : Form
     {
-    const string AppVersion = "1.5.7";
+    const string AppVersion = "1.5.11";
         static readonly string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string NodeExe = Path.Combine(ExeDir, @"runtime\node.exe");
         static readonly string ServerJs = Path.Combine(ExeDir, @"server\server.mjs");

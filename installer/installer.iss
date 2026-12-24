@@ -1,6 +1,6 @@
 ; Inno Setup script for Marvis Proxy
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.7"
+  #define MyAppVersion "1.5.11"
 #endif
 #define MyAppName "Marvis Proxy"
 #define MyAppPublisher "Marvis Proxy contributors"

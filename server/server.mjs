@@ -15,8 +15,10 @@ import { newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/de
 import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 import { rotateDevice } from "../vendor/marvis-plugin/src/marvis/fingerprint.mjs"
+import https from "node:https"
+import { Readable } from "node:stream"
 
-const VERSION = "1.5.7"
+const VERSION = "1.5.11"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -46,6 +48,9 @@ function log(...a) {
   try { appendFileSync(LOG_FILE, line + "\n") } catch {}
   try { console.log(line) } catch {}
 }
+
+process.on("uncaughtException", (e) => { log("[fatal] uncaughtException :: " + String(e && e.stack || e)) })
+process.on("unhandledRejection", (e) => { log("[fatal] unhandledRejection :: " + String(e && e.stack || e)) })
 
 let lastGoodApiKey = ""
 
@@ -550,6 +555,55 @@ async function bundleFor(key) {
   return await hook(async () => accounts[key])
 }
 
+// ---- 对话上游直连 ----
+// 进程带 --use-env-proxy 时，所有 fetch 都绕到 mihomo 海外节点，单次往返实测 1.5~4.3 秒；
+// 而新 qimei36 只有约 5 秒有效期，代理延迟越大越容易等过期变 429，本身也慢。
+// 上游风控真正看的是刚生成的设备指纹（直连实测 0.8 秒 200），所以对话请求走直连；直连失败再退回代理。
+// 直连白名单：对话上游 + qimei 申请（两者都在国内腾讯域名，直连可达）
+const DIRECT_HOSTS = new Set(["yybadaccess.3g.qq.com", "snowflake.qq.com"])
+// --use-env-proxy 会让 https.request 也自动走环境变量里的代理；显式传一个专用 agent 才能真直连。
+const directAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 4 })
+let originFetch = null
+let usedDirect = false
+function directFetch(target, init = {}) {
+  const urlStr = typeof target === "string" ? target : (target instanceof URL ? target.href : String(target && target.url || target))
+  let u = null
+  try { u = new URL(urlStr) } catch {}
+  if (!u || u.protocol !== "https:" || !DIRECT_HOSTS.has(u.hostname) || !originFetch) {
+    return originFetch ? originFetch(target, init) : globalThis.fetch(target, init)
+  }
+  const method = (init.method || "GET").toUpperCase()
+  const headers = {}
+  const h = init.headers
+  if (h && typeof h.forEach === "function") h.forEach((v, k) => { headers[k] = v })
+  else if (Array.isArray(h)) { for (const [k, v] of h) headers[k] = v }
+  else if (h) { for (const [k, v] of Object.entries(h)) headers[k] = v }
+  const body = init.body
+  const bodyOk = body == null || typeof body === "string" || body instanceof Uint8Array || body instanceof ArrayBuffer
+  if (!bodyOk) return originFetch(target, init)
+  usedDirect = true
+  return new Promise((resolve, reject) => {
+    const req = https.request({ hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, method, headers, agent: directAgent }, (res) => {
+      const rh = new Headers()
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (Array.isArray(v)) { for (const x of v) rh.append(k, x) } else if (v != null) rh.set(k, v)
+      }
+      resolve(new Response(Readable.toWeb(res), { status: res.statusCode || 502, headers: rh }))
+    })
+    const onAbort = () => { try { req.destroy(new Error("aborted")) } catch {} }
+    if (init.signal) {
+      if (init.signal.aborted) { onAbort(); return }
+      init.signal.addEventListener("abort", onAbort, { once: true })
+      req.on("close", () => { try { init.signal.removeEventListener("abort", onAbort) } catch {} })
+    }
+    req.on("error", reject)
+    // TLS 握手期间被 abort 时，socket 的 error 可能没有人接，直接变成 uncaughtException 打死进程。
+    req.on("socket", (sock) => { try { sock.on("error", () => {}) } catch {} })
+    if (body != null) req.write(body)
+    req.end()
+  })
+}
+
 const refreshFn = refreshHook()
 const refreshing = new Map()
 const refreshBackoff = new Map()
@@ -853,25 +907,43 @@ async function handleChat(req, res, bodyText) {
     for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
       if (attempt > 0) await sleep(RETRY_DELAYS[attempt - 1] + Math.floor(Math.random() * 500))
       let upstream
+      let tTry = 0
       // 上游挂死时不能永久占住全局队列：每次尝试都带一个到点就 abort 的信号。
       const ac = new AbortController()
       const killTimer = setTimeout(() => { try { ac.abort(new Error("upstream timeout")) } catch {} }, UPSTREAM_TIMEOUT_MS)
       try {
+        tTry = Date.now()
         upstream = await scheduleUpstream(async () => {
-          // 换新 qimei36 必须紧贴 fetch：新指纹生成后约 5 秒窗口内有效，排队/等待会把它等凉。
+          // 整段（换 qimei + 对话请求）都走直连：经 mihomo 海外节点时 rotateDevice 要 2~4.6 秒、
+          // 对话请求 1.5~4.3 秒，会把新 qimei36 的约 5 秒窗口耗掉变 429，也让回答很慢。
+          originFetch = globalThis.fetch
+          globalThis.fetch = directFetch
           try {
-            const nq = await rotateDevice(key)
-            log("[device] rotated qimei36=" + String(nq || "").slice(0, 10) + "... openid=" + key.slice(0, 6) + "...")
-          } catch (e) {
-            log("[device] rotate fail :: " + String(e && e.message || e))
+            // 换新 qimei36 必须紧贴 fetch：新指纹生成后约 5 秒窗口内有效，排队/等待会把它等凉。
+            try {
+              const nq = await rotateDevice(key)
+              log("[device] rotated qimei36=" + String(nq || "").slice(0, 10) + "... openid=" + key.slice(0, 6) + "...")
+            } catch (e) {
+              log("[device] rotate fail :: " + String(e && e.message || e))
+            }
+            const b = await bundleFor(key)
+            const call = () => b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: bodyText,
+              signal: ac.signal,
+            })
+            try {
+              return await call()
+            } catch (e) {
+              log("[chat] direct fetch failed :: " + String(e && e.message || e) + "，改用代理重试")
+              globalThis.fetch = originFetch
+              return await call()
+            }
+          } finally {
+            globalThis.fetch = originFetch
+            originFetch = null
           }
-          const b = await bundleFor(key)
-          return await b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: bodyText,
-            signal: ac.signal,
-          })
         })
       } catch (e) {
         clearTimeout(killTimer)
@@ -882,6 +954,7 @@ async function handleChat(req, res, bodyText) {
         continue
       }
       clearTimeout(killTimer)
+      log("[chat] headers " + (Date.now() - tTry) + "ms status=" + upstream.status + " direct=" + usedDirect)
 
       if (upstream.status === 401) {
         lastStatus = 401; lastText = "sign_in_expired"

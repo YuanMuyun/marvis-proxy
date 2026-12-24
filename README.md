@@ -77,6 +77,27 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Version 1.1.3
 
 ## 更新日志
 
+### v1.5.11
+
+- 真·直连：Node 的 `--use-env-proxy` 会让 `https.request` 也自动走环境变量代理，所以 1.5.10 的直连其实还是被导去了代理。现在直连请求显式传 `new https.Agent()` 专属 agent，实测单次 1.0~1.1 秒稳定 200
+- 修一个偶发崩溃：TLS 握手期间连接被断时，socket 的 error 没人接会变成 uncaughtException 打死服务（`Client network socket disconnected before secure TLS connection was established`）。给直连 socket 挂了 error 监听
+- 新增全局 `uncaughtException` / `unhandledRejection` 日志（`[fatal] ...`），以后出问题先看日志
+
+### v1.5.10
+
+- 修慢的真正瓶颈：`rotateDevice` 申请 qimei36 之前走的是代理（2~4.6 秒），把 5 秒窗口耗掉了。现在整个「换 qimei36 → 对话请求」都在直连窗口内完成（实测单次 1.0~1.2 秒、稳定 200）
+- 直连域名白名单：`yybadaccess.3g.qq.com`（对话）、`snowflake.qq.com`（qimei）；其它请求（节点探测等）仍走代理
+- 去掉每条请求的 `[chat] direct https.request` 噪声日志，保留 `[chat] headers Nms status=... direct=true/false`
+
+### v1.5.9
+
+- 对话上游改为**直连**并打印每次请求的耗时日志（`[chat] headers Nms status=... direct=true/false`），另加全局 uncaughtException / unhandledRejection 日志便于定位偶发崩溃
+
+### v1.5.8
+
+- 修回答慢：对话上游请求改为直连（实测直连 0.8 秒，经 mihomo 海外节点 1.5~4.3 秒）；代理延迟既让回答慢，也容易把刚换的 qimei36 5 秒窗口耗掉变 429。直连失败会自动退回代理重试
+- 其它非对话请求（节点探测等）仍按原样走代理
+
 ### v1.5.7
 
 - 出口节点改为始终选延迟最低的健康节点（原先是盲轮换，会轮到 3 秒延迟的慢节点；新 qimei36 只有约 5 秒有效期，慢节点会让指纹过期后到达上游 → 429）
