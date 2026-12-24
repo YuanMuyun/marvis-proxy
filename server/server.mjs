@@ -16,7 +16,7 @@ import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
 import { rotateDevice } from "../vendor/marvis-plugin/src/marvis/fingerprint.mjs"
 
-const VERSION = "1.5.4"
+const VERSION = "1.5.7"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -410,11 +410,19 @@ async function startAutoMihomo() {
         const pool = alive.length ? alive : built.names
         return pool
       },
+      // 选延迟最低的健康节点（排除 exclude）。风控窗口只认「刚生成的 qimei36 约 5 秒」，
+      // 出口延迟越高越容易把新指纹等过期 → 永远优先最快的节点，盲轮换会选到 3 秒的慢节点。
+      async pickFastest(exclude) {
+        await mihomoCtl.ensureFresh()
+        const alive = built.names.filter((n) => health.get(n) && health.get(n).ok)
+        const pool = (alive.length ? alive : built.names).filter((n) => n !== exclude)
+        if (!pool.length) return null
+        pool.sort((a, b) => (health.get(a) && health.get(a).delay || 99999) - (health.get(b) && health.get(b).delay || 99999))
+        return pool[0]
+      },
       async rotate() {
-        const pool = await mihomoCtl.pickHealthy()
-        if (pool.length < 2) return
-        idx = (idx + 1) % pool.length
-        const name = pool[idx]
+        const name = await mihomoCtl.pickFastest(mihomoCtl.curNode)
+        if (!name) return
         try {
           await setNode(name)
           mihomoCtl.curNode = name
@@ -428,7 +436,8 @@ async function startAutoMihomo() {
         health.set(name, { ok: false, at: Date.now(), fail: (prev.fail || 0) + 1, delay: 0 })
         const alive = built.names.filter((n) => n !== name && (!health.get(n) || health.get(n).ok))
         if (!alive.length) return
-        const next = alive[idx % alive.length]
+        alive.sort((a, b) => (health.get(a) && health.get(a).delay || 99999) - (health.get(b) && health.get(b).delay || 99999))
+        const next = alive[0]
         try { await setNode(next); mihomoCtl.curNode = next; log("[proxy] 摘掉坏节点 " + name + "，切到 " + next) } catch (e) { log("[proxy] 切换节点失败 :: " + (e && e.message || e)) }
       },
     }
@@ -437,7 +446,8 @@ async function startAutoMihomo() {
     mihomoCtl.probeAll().then(async () => {
       const alive = built.names.filter((n) => health.get(n) && health.get(n).ok)
       if (!alive.length) return
-      try { await setNode(alive[0]); idx = built.names.indexOf(alive[0]); mihomoCtl.curNode = alive[0]; log("[proxy] 初始节点 -> " + alive[0]) } catch {}
+      alive.sort((a, b) => (health.get(a) && health.get(a).delay || 99999) - (health.get(b) && health.get(b).delay || 99999))
+      try { await setNode(alive[0]); idx = built.names.indexOf(alive[0]); mihomoCtl.curNode = alive[0]; log("[proxy] 初始节点 -> " + alive[0] + "（最快）") } catch {}
     }).catch(() => {})
     setInterval(() => { mihomoCtl && mihomoCtl.probeAll().catch(() => {}) }, 60_000).unref()
     return mihomoCtl
@@ -593,8 +603,10 @@ let rr = 0
 // ---- 上游节流与风控冷却（防止高频请求被判定为第三方批量调用） ----
 const UPSTREAM_MIN_GAP_MS = 1100      // 两次上游请求的最小间隔
 const UPSTREAM_JITTER_MS = 400        // 在最小间隔上追加的随机抖动上限
-const RISK_COOLDOWN_BASE_MS = 15_000  // 首次撞风控后的冷却
-const RISK_COOLDOWN_MAX_MS = 5 * 60_000
+const RISK_COOLDOWN_BASE_MS = 10_000  // 首次撞风控后的冷却
+const RISK_COOLDOWN_MAX_MS = 90_000
+const COOLING_WAIT_MAX_MS = 10_000      // 请求路径里最多等冷却这么久，再久就直接回 429
+const UPSTREAM_TIMEOUT_MS = 40_000      // 上游等响应头/读正文的最长时间（防挂死）
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let upstreamChain = Promise.resolve()
 let upstreamLastAt = 0
@@ -645,9 +657,12 @@ function pickOrder() {
 }
 
 function jsonRes(res, status, obj) {
-  const body = JSON.stringify(obj)
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) })
-  res.end(body)
+  if (!res || res.writableEnded || res.destroyed) return
+  try {
+    const body = JSON.stringify(obj)
+    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) })
+    res.end(body)
+  } catch {}
 }
 
 function readBody(req, limit = MAX_BODY_BYTES) {
@@ -803,9 +818,10 @@ async function handleChat(req, res, bodyText) {
   }
 
   let lastStatus = 502, lastText = ""
-  // 429/4100404 风控是上游偶发的：退避后重试，每次重试都重新 bundleFor() 现签新 uskey。
-  // 节流、冷却：同一时刻只放行一个上游请求（scheduleUpstream），连续撞风控的账号进入冷却。
-  const RETRY_DELAYS = [1200, 3500]
+  // 429/4100404 风控按「设备指纹 qimei36 + 出口 IP」判：实测一个新 qimei 只在生成后约 5 秒内有效，
+  // 之后同一 qimei 再请求就立刻 429。所以每次上游请求前都换一台新设备（rotateDevice），并立刻发请求；
+  // 不再因为 429 去换出口节点（实测换不换节点都 429，换节点反而可能换到坏节点导致 503）。
+  const RETRY_DELAYS = [150]
 
   let order = pickOrder()
   let ready = order.filter((k) => cooldownLeft(k) === 0)
@@ -813,11 +829,11 @@ async function handleChat(req, res, bodyText) {
     // 所有账号都在风控冷却里：等它们恢复，而不是快速回 429。
     // 上限按最长的冷却（最多 5 分钟）算，客户端断开的就放弃。
     const waitMs = Math.min(...order.map((k) => cooldownLeft(k)))
-    const maxWait = Math.max(RISK_COOLDOWN_MAX_MS, waitMs) + 1000
+    const maxWait = Math.min(COOLING_WAIT_MAX_MS, waitMs) + 1000
     const deadline = Date.now() + maxWait
-    log("[chat] all accounts cooling, wait " + Math.round(waitMs) + "ms")
-    while (Date.now() < deadline && !res.writableEnded) {
-      await sleep(Math.min(waitMs + 60, 5000))
+    log("[chat] all accounts cooling, wait " + Math.round(waitMs) + "ms (最多等 " + maxWait + "ms)")
+    while (Date.now() < deadline && !res.writableEnded && !res.destroyed) {
+      await sleep(Math.min(waitMs + 60, 1000))
       order = pickOrder()
       ready = order.filter((k) => cooldownLeft(k) === 0)
       if (ready.length) break
@@ -833,27 +849,39 @@ async function handleChat(req, res, bodyText) {
   for (const key of ready) {
     await ensureFresh(key)
     let riskHit = false
-    let deviceRotated = false
     let transHit = false // 出口/网络层面失败（5xx/超时/503）：只换节点换 IP，不吃风控冷却
     for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
       if (attempt > 0) await sleep(RETRY_DELAYS[attempt - 1] + Math.floor(Math.random() * 500))
       let upstream
+      // 上游挂死时不能永久占住全局队列：每次尝试都带一个到点就 abort 的信号。
+      const ac = new AbortController()
+      const killTimer = setTimeout(() => { try { ac.abort(new Error("upstream timeout")) } catch {} }, UPSTREAM_TIMEOUT_MS)
       try {
         upstream = await scheduleUpstream(async () => {
+          // 换新 qimei36 必须紧贴 fetch：新指纹生成后约 5 秒窗口内有效，排队/等待会把它等凉。
+          try {
+            const nq = await rotateDevice(key)
+            log("[device] rotated qimei36=" + String(nq || "").slice(0, 10) + "... openid=" + key.slice(0, 6) + "...")
+          } catch (e) {
+            log("[device] rotate fail :: " + String(e && e.message || e))
+          }
           const b = await bundleFor(key)
           return await b.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: bodyText,
+            signal: ac.signal,
           })
         })
       } catch (e) {
+        clearTimeout(killTimer)
         lastStatus = 502; lastText = String(e && e.message || e)
         transHit = true
         if (proxySwitcher) { if (proxySwitcher.markFailed) proxySwitcher.markFailed(); proxySwitcher.rotate() }
         log("[chat] network error :: " + lastText.slice(0, 200))
         continue
       }
+      clearTimeout(killTimer)
 
       if (upstream.status === 401) {
         lastStatus = 401; lastText = "sign_in_expired"
@@ -868,32 +896,34 @@ async function handleChat(req, res, bodyText) {
 
       if (upstream.ok) {
         clearRisk(key)
+        if (res.writableEnded || res.destroyed) return
         res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || (isStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8") })
         if (upstream.body) {
-          try { for await (const chunk of upstream.body) res.write(chunk) } catch (e) { log("[stream] err :: " + String(e && e.message || e)) }
+          let idle = setTimeout(() => { try { ac.abort(new Error("stream idle timeout")) } catch {} }, UPSTREAM_TIMEOUT_MS)
+          try {
+            for await (const chunk of upstream.body) {
+              clearTimeout(idle)
+              idle = setTimeout(() => { try { ac.abort(new Error("stream idle timeout")) } catch {} }, UPSTREAM_TIMEOUT_MS)
+              if (res.writableEnded || res.destroyed) { try { ac.abort(new Error("client gone")) } catch {} ; break }
+              res.write(chunk)
+            }
+          } catch (e) { log("[stream] err :: " + String(e && e.message || e)) }
+          finally { clearTimeout(idle) }
         }
-        res.end()
+        if (!res.writableEnded) res.end()
         return
       }
 
+      const textTimer = setTimeout(() => { try { ac.abort(new Error("upstream body timeout")) } catch {} }, UPSTREAM_TIMEOUT_MS)
       const txt = await upstream.text().catch(() => "")
+      clearTimeout(textTimer)
       lastStatus = upstream.status; lastText = txt
       log("[chat] upstream status=" + upstream.status + " openid=" + key.slice(0, 6) + "... attempt=" + (attempt + 1))
 
       // 4100404 / risk_blocked：上游风控。退避重试；全部失败后该账号进入冷却。
       if (upstream.status === 429 || /risk_blocked|4100404/.test(txt)) {
         riskHit = true
-        if (proxySwitcher) proxySwitcher.rotate()
-        // 4100404 也可能是本机设备指纹（qimei36）被上游拉黑：换一台「新设备」再试。
-        if (!deviceRotated) {
-          deviceRotated = true
-          try {
-            const nq = await rotateDevice(key)
-            log("[device] rotated qimei36=" + nq.slice(0, 10) + "... openid=" + key.slice(0, 6) + "...")
-          } catch (e) {
-            log("[device] rotate fail :: " + String(e && e.message || e))
-          }
-        }
+        // 下一次尝试前会再 rotateDevice 换新指纹（见 scheduleUpstream 回调），这里不再换出口节点。
         continue
       }
       // 额度用尽 / 登录态过期：这个账号不可用，换下一个账号。
@@ -927,6 +957,7 @@ async function handleChat(req, res, bodyText) {
 
 // 对话请求排队（全局）：同时只处理 MAX_CONCURRENT 个（默认 1），其余排队等待
 const MAX_CONCURRENT = Math.max(1, Number(process.env.MARVIS_MAX_CONCURRENT || 1))
+const QUEUE_MAX_WAIT_MS = Math.max(10_000, Number(process.env.MARVIS_QUEUE_MAX_WAIT_MS || 150_000))
 let activeChats = 0
 const chatQueue = []
 
@@ -960,9 +991,33 @@ const server = http.createServer(async (req, res) => {
     if (!acctKeys().length) return jsonRes(res, 503, { error: { message: "no marvis accounts; open the Marvis Proxy window and log in first", type: "no_accounts" } })
 
     // 排队限流：同一时刻只处理一个对话请求，其余按到达顺序排队，避免多个请求并发撞上游风控。
+    // 队列里的请求若客户端已断开要立刻挪掉，否则会堵住整条队列；排队最多等 QUEUE_MAX_WAIT_MS。
     if (activeChats >= MAX_CONCURRENT) {
       const started = Date.now()
-      await new Promise((resolve) => chatQueue.push(resolve))
+      let timedOut = false
+      await new Promise((resolve) => {
+        const waiter = { res, resolve, done: false }
+        chatQueue.push(waiter)
+        const onClose = () => {
+          if (waiter.done) return
+          waiter.done = true
+          const i = chatQueue.indexOf(waiter)
+          if (i >= 0) chatQueue.splice(i, 1)
+          resolve()
+        }
+        res.once("close", onClose)
+        const timer = setTimeout(() => {
+          if (waiter.done) return
+          timedOut = true
+          waiter.done = true
+          const i = chatQueue.indexOf(waiter)
+          if (i >= 0) chatQueue.splice(i, 1)
+          resolve()
+        }, QUEUE_MAX_WAIT_MS)
+        timer.unref && timer.unref()
+      })
+      if (timedOut) return jsonRes(res, 503, { error: { message: "排队超时，请稍后重试", type: "queue_timeout" } })
+      if (res.writableEnded || res.destroyed) return
       log("[queue] 等待 " + (Date.now() - started) + "ms 后开始处理")
     }
     activeChats++
@@ -971,8 +1026,14 @@ const server = http.createServer(async (req, res) => {
       return await handleChat(req, res, bodyText)
     } finally {
       activeChats--
-      const next = chatQueue.shift()
-      if (next) next()
+      while (chatQueue.length) {
+        const w = chatQueue.shift()
+        if (!w || w.done) continue
+        if (w.res.writableEnded || w.res.destroyed) { w.done = true; try { w.resolve() } catch {} ; continue }
+        w.done = true
+        try { w.resolve() } catch {}
+        break
+      }
     }
   } catch (e) {
     if (e && e.code === "TOO_LARGE") { try { jsonRes(res, 413, { error: { message: "request body too large" } }) } catch {} return }
