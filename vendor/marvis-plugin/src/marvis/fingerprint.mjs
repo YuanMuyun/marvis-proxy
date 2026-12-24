@@ -155,6 +155,18 @@ export function fingerprintHint() {
 export async function pairOf(busInfo, guid = "") {
   const openid = openidOfBusInfo(busInfo)
 
+  // ⓪-1 风控换机：如果这个 openid 被指定了新的 qimei36，必须用同源的本地签名
+  //     （mintUskey(newQimei, busInfo)）；SDK 的 uskey 绑的是本机旧 qimei，混用会 403。
+  const ov = openid ? deviceOverrides.get(openid) : ""
+  if (ov && busInfo) {
+    try {
+      const uskey = mintUskey(ov, busInfo)
+      if (uskey) return { uskey, qimei36: ov }
+    } catch {
+      /* 签不出来 → 走 SDK */
+    }
+  }
+
   // ⓪ **native SDK 现签优先**（2026-12-23 起的第一顺位）。
   //
   //   上游 2026-12 起校验的是「uskey 由官方 Beacon SDK 按本次 bus_info 现场签名」：
@@ -289,6 +301,62 @@ function saveQimeiCache() {
 }
 
 loadQimeiCache()
+
+// ---- 设备指纹覆盖（撞 4100404 后换一台「新设备」） ----
+// openid → qimei36。一旦存在，pairOf 会优先用它 + mintUskey 本地签名。
+const deviceOverrides = new Map()
+
+function deviceOverrideFile() {
+  return join(dirname(qimeiCacheFile()), "device-override.json")
+}
+
+function loadDeviceOverrides() {
+  try {
+    const data = JSON.parse(readFileSync(deviceOverrideFile(), "utf8"))
+    for (const [openid, q] of Object.entries(data || {})) {
+      if (typeof q === "string" && /^[0-9a-f]{36}$/i.test(q)) deviceOverrides.set(openid, q)
+    }
+  } catch { /* 没有就是空的 */ }
+}
+
+function saveDeviceOverrides() {
+  try {
+    const file = deviceOverrideFile()
+    mkdirSync(dirname(file), { recursive: true })
+    const data = {}
+    for (const [openid, q] of deviceOverrides) data[openid] = q
+    const tmp = `${file}.tmp`
+    writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 })
+    renameSync(tmp, file)
+  } catch { /* 写不进去就算了 */ }
+}
+
+loadDeviceOverrides()
+
+/** 当前账号是否已换过设备（返回 qimei36，空串表示未换过） */
+export function deviceOverrideOf(openid) {
+  return deviceOverrides.get(openid) || ""
+}
+
+/** 换一台新设备：随机 MAC → 向上游 qimei 服务申请新 qimei36 → 落盘覆盖 */
+export async function rotateDevice(openid) {
+  if (!openid) throw new Error("rotateDevice: openid required")
+  const cfg = qimeiConfig()
+  if (!cfg) throw new Error("rotateDevice: qimei config unavailable")
+  const macBuf = randomBytes(6)
+  macBuf[0] = (macBuf[0] & 0xfe) | 0x02 // 单播 + 本地管理地址
+  const mac = macBuf.toString("hex")
+  const { qimei36 } = await generateQimei(mac, cfg)
+  if (!/^[0-9a-f]{36}$/i.test(qimei36 || "")) throw new Error("rotateDevice: invalid qimei36")
+  deviceOverrides.set(openid, qimei36)
+  saveDeviceOverrides()
+  return qimei36
+}
+
+/** 恢复用本机 SDK 指纹 */
+export function clearDeviceOverride(openid) {
+  if (deviceOverrides.delete(openid)) saveDeviceOverrides()
+}
 
 let localQimeiFailLogged = false
 

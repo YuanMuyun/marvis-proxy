@@ -14,8 +14,9 @@ import { authorizeUrl, parseCallback, deviceGuid } from "../vendor/marvis-plugin
 import { newDeviceGuid, stateOfUrl } from "../vendor/marvis-plugin/src/marvis/device.mjs"
 import { startBrowserLogin } from "./browser-login.mjs"
 import { fetchUserProfile, accountLabel } from "../vendor/marvis-plugin/src/marvis/profile.mjs"
+import { rotateDevice } from "../vendor/marvis-plugin/src/marvis/fingerprint.mjs"
 
-const VERSION = "1.5.1"
+const VERSION = "1.5.4"
 const LOG_MAX_BYTES = 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 const DATA_DIR = process.env.MARVIS_PROXY_DATA
@@ -364,19 +365,81 @@ async function startAutoMihomo() {
     }
     if (!ready) { log("[proxy] mihomo API 未就绪，放弃自动出口"); try { mihomoProc && mihomoProc.kill() } catch {} ; mihomoProc = null; return null }
     let idx = 0
+    // 节点健康表：延迟探测（mihomo 控制 API）结果；坏节点（503/超时）先摘掉，恢复后再放回。
+    const health = new Map() // name -> { ok, at, fail }
+    const PROBE_URL = "https://www.gstatic.com/generate_204"
+    async function probeOne(name) {
+      try {
+        const u = "http://127.0.0.1:" + ctrlPort + "/proxies/" + encodeURIComponent(name) + "/delay?timeout=4000&url=" + encodeURIComponent(PROBE_URL)
+        const r = await fetch(u, { signal: AbortSignal.timeout(6000) })
+        if (!r.ok) throw new Error("HTTP " + r.status)
+        const j = await r.json()
+        const ms = Number(j && j.delay) || 0
+        if (ms > 0) { health.set(name, { ok: true, at: Date.now(), fail: 0, delay: ms }); return true }
+        throw new Error("no delay")
+      } catch {
+        const prev = health.get(name) || { fail: 0 }
+        health.set(name, { ok: false, at: Date.now(), fail: (prev.fail || 0) + 1, delay: 0 })
+        return false
+      }
+    }
+    async function probeAll() {
+      const results = await Promise.all(built.names.map((n) => probeOne(n)))
+      const alive = built.names.filter((n) => health.get(n) && health.get(n).ok)
+      log("[proxy] 节点探测：可用 " + alive.length + "/" + built.names.length + "（" + alive.map((n) => n + " " + health.get(n).delay + "ms").join(", ") + "）")
+      return alive
+    }
+    const setNode = async (name) => {
+      await fetch("http://127.0.0.1:" + ctrlPort + "/proxies/MARVIS", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }), signal: AbortSignal.timeout(3000) })
+    }
     mihomoCtl = {
       mixedPort, ctrlPort, nodes: built.names,
+      deadline: 0, // 下次允许探测的时间（避免每次都跑全套探测）
+      health,
+      probeAll,
+      curNode: built.names[0] || "",
+      currentNode() { return mihomoCtl.curNode },
+      async ensureFresh() {
+        if (Date.now() < (mihomoCtl.deadline || 0)) return
+        mihomoCtl.deadline = Date.now() + 60_000
+        await probeAll().catch(() => {})
+      },
+      async pickHealthy() {
+        await mihomoCtl.ensureFresh()
+        const alive = built.names.filter((n) => !health.get(n) || health.get(n).ok)
+        const pool = alive.length ? alive : built.names
+        return pool
+      },
       async rotate() {
-        if (built.names.length < 2) return
-        idx = (idx + 1) % built.names.length
-        const name = built.names[idx]
+        const pool = await mihomoCtl.pickHealthy()
+        if (pool.length < 2) return
+        idx = (idx + 1) % pool.length
+        const name = pool[idx]
         try {
-          await fetch("http://127.0.0.1:" + ctrlPort + "/proxies/MARVIS", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }), signal: AbortSignal.timeout(3000) })
+          await setNode(name)
+          mihomoCtl.curNode = name
           log("[proxy] mihomo 切换节点 -> " + name)
         } catch (e) { log("[proxy] mihomo 切换节点失败 :: " + (e && e.message || e)) }
       },
+      // 某节点刚失败：标记并立刻摘掉（若还有别的可用节点就切过去）
+      async markFailed(name) {
+        if (!name) return
+        const prev = health.get(name) || { fail: 0 }
+        health.set(name, { ok: false, at: Date.now(), fail: (prev.fail || 0) + 1, delay: 0 })
+        const alive = built.names.filter((n) => n !== name && (!health.get(n) || health.get(n).ok))
+        if (!alive.length) return
+        const next = alive[idx % alive.length]
+        try { await setNode(next); mihomoCtl.curNode = next; log("[proxy] 摘掉坏节点 " + name + "，切到 " + next) } catch (e) { log("[proxy] 切换节点失败 :: " + (e && e.message || e)) }
+      },
     }
     log("[proxy] 自动出口已就绪：mihomo 127.0.0.1:" + mixedPort + "，节点 " + built.names.length + " 个（" + built.names.join(", ") + "），来源 " + prof)
+    // 启动后做一次节点探测，并把第一个可用节点设为当前出口
+    mihomoCtl.probeAll().then(async () => {
+      const alive = built.names.filter((n) => health.get(n) && health.get(n).ok)
+      if (!alive.length) return
+      try { await setNode(alive[0]); idx = built.names.indexOf(alive[0]); mihomoCtl.curNode = alive[0]; log("[proxy] 初始节点 -> " + alive[0]) } catch {}
+    }).catch(() => {})
+    setInterval(() => { mihomoCtl && mihomoCtl.probeAll().catch(() => {}) }, 60_000).unref()
     return mihomoCtl
   })()
   try { return await mihomoStarting } finally { mihomoStarting = null }
@@ -407,6 +470,7 @@ async function startProxyPool() {
     const origCurrent = proxySwitcher.current.bind(proxySwitcher)
     proxySwitcher.rotate = () => { mihomoCtl.rotate(); return origRotate() }
     proxySwitcher.current = () => ({ host: "mihomo", port: mihomoCtl.mixedPort })
+    proxySwitcher.markFailed = () => { try { return mihomoCtl.markFailed(mihomoCtl.currentNode ? mihomoCtl.currentNode() : "") } catch {} }
   }
 }
 
@@ -746,13 +810,18 @@ async function handleChat(req, res, bodyText) {
   let order = pickOrder()
   let ready = order.filter((k) => cooldownLeft(k) === 0)
   if (order.length && !ready.length) {
+    // 所有账号都在风控冷却里：等它们恢复，而不是快速回 429。
+    // 上限按最长的冷却（最多 5 分钟）算，客户端断开的就放弃。
     const waitMs = Math.min(...order.map((k) => cooldownLeft(k)))
-    // 单账号场景不要立刻失败：等最短冷却（最多 20 秒）后自动重试一次。
-    if (waitMs <= 20000) {
-      log("[chat] all accounts cooling, wait " + Math.round(waitMs) + "ms")
-      await sleep(waitMs + 60)
+    const maxWait = Math.max(RISK_COOLDOWN_MAX_MS, waitMs) + 1000
+    const deadline = Date.now() + maxWait
+    log("[chat] all accounts cooling, wait " + Math.round(waitMs) + "ms")
+    while (Date.now() < deadline && !res.writableEnded) {
+      await sleep(Math.min(waitMs + 60, 5000))
       order = pickOrder()
       ready = order.filter((k) => cooldownLeft(k) === 0)
+      if (ready.length) break
+      if (Date.now() >= deadline) break
     }
   }
   if (order.length && !ready.length) {
@@ -764,6 +833,8 @@ async function handleChat(req, res, bodyText) {
   for (const key of ready) {
     await ensureFresh(key)
     let riskHit = false
+    let deviceRotated = false
+    let transHit = false // 出口/网络层面失败（5xx/超时/503）：只换节点换 IP，不吃风控冷却
     for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
       if (attempt > 0) await sleep(RETRY_DELAYS[attempt - 1] + Math.floor(Math.random() * 500))
       let upstream
@@ -778,9 +849,10 @@ async function handleChat(req, res, bodyText) {
         })
       } catch (e) {
         lastStatus = 502; lastText = String(e && e.message || e)
-        if (proxySwitcher) proxySwitcher.rotate()
+        transHit = true
+        if (proxySwitcher) { if (proxySwitcher.markFailed) proxySwitcher.markFailed(); proxySwitcher.rotate() }
         log("[chat] network error :: " + lastText.slice(0, 200))
-        break
+        continue
       }
 
       if (upstream.status === 401) {
@@ -812,6 +884,16 @@ async function handleChat(req, res, bodyText) {
       if (upstream.status === 429 || /risk_blocked|4100404/.test(txt)) {
         riskHit = true
         if (proxySwitcher) proxySwitcher.rotate()
+        // 4100404 也可能是本机设备指纹（qimei36）被上游拉黑：换一台「新设备」再试。
+        if (!deviceRotated) {
+          deviceRotated = true
+          try {
+            const nq = await rotateDevice(key)
+            log("[device] rotated qimei36=" + nq.slice(0, 10) + "... openid=" + key.slice(0, 6) + "...")
+          } catch (e) {
+            log("[device] rotate fail :: " + String(e && e.message || e))
+          }
+        }
         continue
       }
       // 额度用尽 / 登录态过期：这个账号不可用，换下一个账号。
@@ -822,7 +904,8 @@ async function handleChat(req, res, bodyText) {
       }
       // 上游 5xx：也值得退避重试一两次。
       if (upstream.status >= 500) {
-        if (proxySwitcher) proxySwitcher.rotate()
+        transHit = true
+        if (proxySwitcher) { if (proxySwitcher.markFailed) proxySwitcher.markFailed(); proxySwitcher.rotate() }
         continue
       }
       // 其余 4xx 原样透出。
@@ -833,10 +916,19 @@ async function handleChat(req, res, bodyText) {
     if (riskHit) {
       const ms = markRiskBlocked(key)
       log("[risk] cooldown " + key.slice(0, 6) + "... " + Math.round(ms / 1000) + "s")
+    } else if (transHit && !accountError.get(key)) {
+      // 纯出口失败：不写 15s+ 风控冷却，只短暂停 2 秒后放开（下一个请求立刻可试）
+      cooldownUntil.set(key, Date.now() + 2000)
+      log("[chat] 出口异常，账号不做风控冷却（2s 后恢复）")
     }
   }
   jsonRes(res, lastStatus, { error: { message: lastText.slice(0, 500), type: "upstream_error" } })
 }
+
+// 对话请求排队（全局）：同时只处理 MAX_CONCURRENT 个（默认 1），其余排队等待
+const MAX_CONCURRENT = Math.max(1, Number(process.env.MARVIS_MAX_CONCURRENT || 1))
+let activeChats = 0
+const chatQueue = []
 
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
@@ -867,8 +959,21 @@ const server = http.createServer(async (req, res) => {
     }
     if (!acctKeys().length) return jsonRes(res, 503, { error: { message: "no marvis accounts; open the Marvis Proxy window and log in first", type: "no_accounts" } })
 
-    const bodyText = await readBody(req)
-    return await handleChat(req, res, bodyText)
+    // 排队限流：同一时刻只处理一个对话请求，其余按到达顺序排队，避免多个请求并发撞上游风控。
+    if (activeChats >= MAX_CONCURRENT) {
+      const started = Date.now()
+      await new Promise((resolve) => chatQueue.push(resolve))
+      log("[queue] 等待 " + (Date.now() - started) + "ms 后开始处理")
+    }
+    activeChats++
+    try {
+      const bodyText = await readBody(req)
+      return await handleChat(req, res, bodyText)
+    } finally {
+      activeChats--
+      const next = chatQueue.shift()
+      if (next) next()
+    }
   } catch (e) {
     if (e && e.code === "TOO_LARGE") { try { jsonRes(res, 413, { error: { message: "request body too large" } }) } catch {} return }
     try { jsonRes(res, 500, { error: { message: String(e && e.stack || e), type: "server_error" } }) } catch {}

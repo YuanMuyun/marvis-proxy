@@ -149,13 +149,26 @@ export async function generateQimei(mac, config, opts = {}) {
   })
 
   const headers = { ...(config.headers || {}), "Accept-Encoding": "identity" }
-  const response = await fetch(config.endpoint, {
-    method: "POST",
-    headers,
-    body,
-    redirect: "manual",
-    signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
-  })
+  // 申请 qimei 走短超时 + 重试：代理切换节点的一瞬间可能连不上，等几百毫秒再试即可恢复。
+  // 不靠全局 fetch 的默认超时（会拖很久），也避免单次失败就把这次换设备放弃掉。
+  const timeoutMs = opts.timeoutMs ?? 8000
+  let response = null
+  let lastErr = null
+  for (let i = 0; i < 3 && !response; i += 1) {
+    if (i > 0) await new Promise((r) => setTimeout(r, 600 * i))
+    try {
+      response = await fetch(config.endpoint, {
+        method: "POST",
+        headers,
+        body,
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (e) {
+      lastErr = e
+    }
+  }
+  if (!response) throw lastErr || new Error("QIMEI 请求失败")
   const text = await response.text()
   if (!response.ok) {
     throw new Error(`QIMEI 上游 HTTP ${response.status}: ${text.slice(0, 200)}`)
