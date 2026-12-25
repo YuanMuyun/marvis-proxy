@@ -9,3 +9,4 @@ runtime/node.exe
 tools/
 vendor/mihomo/
 android-signing/
+android-build/
