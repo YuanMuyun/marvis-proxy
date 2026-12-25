@@ -8,3 +8,4 @@ config.json
 runtime/node.exe
 tools/
 vendor/mihomo/
+android-signing/
